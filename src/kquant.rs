@@ -1,9 +1,11 @@
-//! Dense decode matvec over declared BF16, Q6_K and Q8_0 matrix wires.
+//! Dense decode matvec over declared raw and packed matrix wires.
 //!
-//! Q6_K and Q8_0 use the GGUF blocks kept by the package. One-token decode
-//! accepts BF16 activations and returns BF16 unless FP32 is requested explicitly.
+//! Q6_K and Q8_0 use the GGUF blocks kept by the package, while GGUF F16 and
+//! F32 weights retain their source precision during multiplication. One-token
+//! decode accepts BF16 activations and returns BF16 unless FP32 is requested
+//! explicitly.
 
-use crate::package::{DirectWeight, WeightFormat};
+use crate::package::{DirectHeader, DirectWeight, WeightFormat};
 use anyhow::{Context, Result, ensure};
 use half::bf16;
 
@@ -15,9 +17,49 @@ pub enum OutputPrecision {
     F32,
 }
 
+/// Concrete storage selected after validating the parameter's semantics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DenseWire {
+    Bf16,
+    F16,
+    F32,
+    Q6K,
+    Q8_0,
+}
+
+impl DenseWire {
+    fn from_format(format: WeightFormat) -> Result<Self> {
+        use crate::ggml::Codec;
+        use crate::package::gguf::qwen::Semantics;
+        match format {
+            WeightFormat::Bf16 => Ok(Self::Bf16),
+            WeightFormat::Q6K => Ok(Self::Q6K),
+            WeightFormat::Q8_0 => Ok(Self::Q8_0),
+            WeightFormat::Gguf {
+                codec,
+                semantics: Semantics::Plain,
+            } => match codec {
+                Codec::Bf16 => Ok(Self::Bf16),
+                Codec::F16 => Ok(Self::F16),
+                Codec::F32 => Ok(Self::F32),
+                Codec::Q8_0 => Ok(Self::Q8_0),
+                _ => anyhow::bail!("unsupported dense GGUF codec {codec:?}"),
+            },
+            WeightFormat::Gguf { .. } => {
+                anyhow::bail!("dense GGUF matrices require plain parameter semantics")
+            }
+        }
+    }
+
+    pub(crate) fn is_raw(self) -> bool {
+        matches!(self, Self::Bf16 | Self::F16 | Self::F32)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DenseGeometry {
     format: WeightFormat,
+    wire: DenseWire,
     output: usize,
     input: usize,
     matrix_bytes: usize,
@@ -25,12 +67,21 @@ pub struct DenseGeometry {
 
 impl DenseGeometry {
     pub fn from_weight(weight: &DirectWeight) -> Result<Self> {
+        Self::from_parts(weight.format, &weight.shape, weight.bytes.len())
+    }
+
+    /// Validate dense storage geometry without loading the matrix payload.
+    pub fn from_header(header: &DirectHeader) -> Result<Self> {
+        Self::from_parts(header.format, &header.shape, header.bytes)
+    }
+
+    fn from_parts(format: WeightFormat, shape: &[usize], bytes: usize) -> Result<Self> {
         ensure!(
-            weight.shape.len() == 2,
+            shape.len() == 2,
             "dense matvec requires a two-dimensional matrix"
         );
-        let output = weight.shape[0];
-        let input = weight.shape[1];
+        let output = shape[0];
+        let input = shape[1];
         ensure!(
             output > 0 && input > 0,
             "dense matrix dimensions must be positive"
@@ -39,12 +90,14 @@ impl DenseGeometry {
             output <= u32::MAX as usize && input <= u32::MAX as usize,
             "dense matrix dimensions exceed Metal uint range"
         );
-        let row_bytes = match weight.format {
-            WeightFormat::Bf16 => input.checked_mul(2),
-            WeightFormat::Q6K if input.is_multiple_of(256) => {
+        let wire = DenseWire::from_format(format)?;
+        let row_bytes = match wire {
+            DenseWire::Bf16 | DenseWire::F16 => input.checked_mul(2),
+            DenseWire::F32 => input.checked_mul(4),
+            DenseWire::Q6K if input.is_multiple_of(256) => {
                 input.checked_div(256).and_then(|v| v.checked_mul(210))
             }
-            WeightFormat::Q8_0 if input.is_multiple_of(32) => {
+            DenseWire::Q8_0 if input.is_multiple_of(32) => {
                 input.checked_div(32).and_then(|v| v.checked_mul(34))
             }
             _ => None,
@@ -54,16 +107,17 @@ impl DenseGeometry {
             .checked_mul(row_bytes)
             .context("dense matrix size overflow")?;
         ensure!(
-            matrix_bytes == weight.bytes.len(),
+            matrix_bytes == bytes,
             "dense matrix has {} bytes; expected {matrix_bytes}",
-            weight.bytes.len()
+            bytes
         );
         ensure!(
             matrix_bytes <= u32::MAX as usize,
             "dense matrix exceeds Metal address range"
         );
         Ok(Self {
-            format: weight.format,
+            format,
+            wire,
             output,
             input,
             matrix_bytes,
@@ -76,6 +130,9 @@ impl DenseGeometry {
 
     pub fn format(self) -> WeightFormat {
         self.format
+    }
+    pub(crate) fn wire(self) -> DenseWire {
+        self.wire
     }
     pub fn input(self) -> usize {
         self.input
@@ -102,6 +159,52 @@ impl DenseGeometry {
             .checked_mul(64)
             .context("dense grid size overflow")
     }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn parallel_raw_matvec(self) -> bool {
+        // F16 and F32 wires are admitted only for plain GGUF matrices, and a
+        // full vector pass supplies four elements to each of the 256 row threads.
+        matches!(self.wire, DenseWire::F16 | DenseWire::F32)
+            && self.output <= 512
+            && self.input >= 1024
+            && self.input.is_multiple_of(4)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn parallel_q8_matvec(self) -> bool {
+        matches!(
+            self.format,
+            WeightFormat::Gguf {
+                codec: crate::ggml::Codec::Q8_0,
+                semantics: crate::package::gguf::qwen::Semantics::Plain,
+            }
+        ) && matches!(
+            (self.output, self.input),
+            (640, 2560) | (512, 2560) | (10240, 2560) | (6144, 2560) | (2560, 6144) | (12288, 2560)
+        )
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn matvec_dispatch(self) -> Result<(usize, usize)> {
+        if self.parallel_q8_matvec() {
+            Ok((
+                self.output
+                    .div_ceil(2)
+                    .checked_mul(64)
+                    .context("dense grid size overflow")?,
+                64,
+            ))
+        } else if self.parallel_raw_matvec() {
+            Ok((
+                self.output
+                    .checked_mul(256)
+                    .context("dense grid size overflow")?,
+                256,
+            ))
+        } else {
+            Ok((self.grid_threads()?, 64))
+        }
+    }
 }
 
 pub fn validate_activation(input: &[u16], geometry: DenseGeometry) -> Result<()> {
@@ -118,7 +221,7 @@ pub fn validate_activation(input: &[u16], geometry: DenseGeometry) -> Result<()>
 
 #[cfg(target_os = "macos")]
 mod gpu {
-    use super::{DenseGeometry, METAL_SOURCE, OutputPrecision, validate_activation};
+    use super::{DenseGeometry, DenseWire, METAL_SOURCE, OutputPrecision, validate_activation};
     use crate::metal::{Batch, Binding, Buffer, Metal, Pipeline};
     use crate::package::{DirectWeight, WeightFormat};
     use anyhow::{Context, Result, ensure};
@@ -178,16 +281,29 @@ mod gpu {
         pub fn new(metal: &Metal, direct: &DirectWeight) -> Result<Self> {
             let weight = DeviceMatrix::upload(metal, direct)?;
             let geometry = weight.geometry;
-            let (bf16_name, f32_name) = match geometry.format {
-                WeightFormat::Bf16 => ("dense_raw_bf16_bf16", "dense_raw_bf16_f32"),
-                WeightFormat::Q6K => ("dense_q6_k_bf16", "dense_q6_k_f32"),
-                WeightFormat::Q8_0 => ("dense_q8_0_bf16", "dense_q8_0_f32"),
+            let (bf16_name, f32_name) = match geometry.wire {
+                DenseWire::Bf16 => ("dense_raw_bf16_bf16", "dense_raw_bf16_f32"),
+                DenseWire::F16 if geometry.parallel_raw_matvec() => {
+                    ("dense_raw_f16_parallel_bf16", "dense_raw_f16_parallel_f32")
+                }
+                DenseWire::F32 if geometry.parallel_raw_matvec() => {
+                    ("dense_raw_f32_parallel_bf16", "dense_raw_f32_parallel_f32")
+                }
+                DenseWire::F16 => ("dense_raw_f16_bf16", "dense_raw_f16_f32"),
+                DenseWire::F32 => ("dense_raw_f32_bf16", "dense_raw_f32_f32"),
+                DenseWire::Q6K => ("dense_q6_k_bf16", "dense_q6_k_f32"),
+                DenseWire::Q8_0 if geometry.parallel_q8_matvec() => {
+                    ("dense_gguf_q8_0_row_bf16", "dense_gguf_q8_0_row_f32")
+                }
+                DenseWire::Q8_0 => ("dense_q8_0_bf16", "dense_q8_0_f32"),
             };
             let bf16 = metal.compile_msl_strict(METAL_SOURCE, bf16_name)?;
             let f32 = metal.compile_msl_strict(METAL_SOURCE, f32_name)?;
+            let (_, threads_per_group) = geometry.matvec_dispatch()?;
             ensure!(
-                bf16.max_threads_per_threadgroup() >= 64 && f32.max_threads_per_threadgroup() >= 64,
-                "dense matvec requires a 64-thread Metal group"
+                bf16.max_threads_per_threadgroup() >= threads_per_group
+                    && f32.max_threads_per_threadgroup() >= threads_per_group,
+                "dense matvec requires a {threads_per_group}-thread Metal group"
             );
             let dims = metal.shared_buffer(8)?;
             dims.write_bytes(
@@ -259,9 +375,49 @@ mod gpu {
                     offset: 0,
                 },
             ];
+            let (grid, group) = self.geometry.matvec_dispatch()?;
             // SAFETY: The caller supplies disjoint, typed buffers. Validated
             // dimensions cover every matrix row and one complete input vector.
-            unsafe { batch.dispatch_1d(pipeline, &bindings, self.geometry.grid_threads()?, 64) }
+            unsafe { batch.dispatch_1d(pipeline, &bindings, grid, group) }
+        }
+
+        /// Project into the first `rows` BF16 outputs of a four-row Q8 matrix.
+        ///
+        /// # Safety
+        /// The contract of `encode` applies, with `output` covering `rows`.
+        pub(crate) unsafe fn encode_prefix_bf16(
+            &self,
+            batch: &mut Batch,
+            input: &Buffer,
+            output: &Buffer,
+            rows: usize,
+        ) -> Result<()> {
+            ensure!(
+                rows <= self.geometry.output
+                    && rows.is_multiple_of(8)
+                    && input.byte_len() >= self.geometry.input_bytes()
+                    && output.byte_len() >= rows * 2
+                    && !self.geometry.parallel_q8_matvec()
+                    && self.geometry.wire == DenseWire::Q8_0,
+                "dense prefix geometry differs"
+            );
+            let bindings = [
+                self.weight.binding(),
+                Binding {
+                    buffer: input,
+                    offset: 0,
+                },
+                Binding {
+                    buffer: output,
+                    offset: 0,
+                },
+                Binding {
+                    buffer: &self.dims,
+                    offset: 0,
+                },
+            ];
+            // SAFETY: One group writes eight rows, all inside the checked prefix.
+            unsafe { batch.dispatch_1d(&self.bf16, &bindings, rows / 8 * 64, 64) }
         }
 
         fn run_bytes(
@@ -313,12 +469,102 @@ mod gpu {
                 .collect())
         }
     }
+
+    /// Two raw F16 matrices over one BF16 input, encoded as one dispatch so
+    /// a matrix of a few rows does not run alone on a few GPU cores.
+    pub(crate) struct RawF16Pair {
+        pipeline: Pipeline,
+        dims: Buffer,
+        geometry: [DenseGeometry; 2],
+    }
+
+    impl RawF16Pair {
+        /// `None` unless both matrices take the parallel raw F16 kernel with
+        /// one input width.
+        pub(crate) fn new(
+            metal: &Metal,
+            first: &DenseMatvec,
+            second: &DenseMatvec,
+        ) -> Result<Option<Self>> {
+            let geometry = [first.geometry, second.geometry];
+            if !geometry
+                .iter()
+                .all(|g| g.wire == DenseWire::F16 && g.parallel_raw_matvec())
+                || geometry[0].input != geometry[1].input
+            {
+                return Ok(None);
+            }
+            let pipeline =
+                metal.compile_msl_strict(METAL_SOURCE, "dense_raw_f16_parallel_pair_bf16")?;
+            ensure!(
+                pipeline.max_threads_per_threadgroup() >= 256,
+                "dense matvec pair requires a 256-thread Metal group"
+            );
+            let dims = metal.shared_buffer(12)?;
+            let words = [geometry[0].input, geometry[0].output, geometry[1].output];
+            dims.write_bytes(
+                0,
+                &words
+                    .iter()
+                    .flat_map(|&word| (word as u32).to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )?;
+            Ok(Some(Self {
+                pipeline,
+                dims,
+                geometry,
+            }))
+        }
+
+        /// # Safety
+        /// The contract of `DenseMatvec::encode` applies to both matrices,
+        /// with BF16 outputs.
+        pub(crate) unsafe fn encode(
+            &self,
+            batch: &mut Batch,
+            matrices: [&DenseMatvec; 2],
+            input: &Buffer,
+            outputs: [&Buffer; 2],
+        ) -> Result<()> {
+            ensure!(
+                matrices[0].geometry == self.geometry[0]
+                    && matrices[1].geometry == self.geometry[1]
+                    && input.byte_len() >= self.geometry[0].input_bytes(),
+                "dense matvec pair geometry differs"
+            );
+            for (geometry, output) in self.geometry.iter().zip(outputs) {
+                ensure!(
+                    output.byte_len() >= geometry.output_bytes(OutputPrecision::Bf16)?,
+                    "dense output buffer is too small"
+                );
+            }
+            let bind = |buffer| Binding { buffer, offset: 0 };
+            let bindings = [
+                matrices[0].weight.binding(),
+                matrices[1].weight.binding(),
+                bind(input),
+                bind(outputs[0]),
+                bind(outputs[1]),
+                bind(&self.dims),
+            ];
+            let rows = self.geometry[0].output + self.geometry[1].output;
+            // SAFETY: The caller supplies disjoint, typed buffers, and each group
+            // writes one row of one output inside its checked extent.
+            unsafe { batch.dispatch_1d(&self.pipeline, &bindings, rows * 256, 256) }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub use gpu::DenseMatvec;
 #[cfg(target_os = "macos")]
-pub(crate) use gpu::DeviceMatrix;
+pub(crate) use gpu::{DeviceMatrix, RawF16Pair};
+
+#[cfg(test)]
+pub(crate) mod gguf_tests;
+
+#[cfg(test)]
+mod q8_row_tests;
 
 #[cfg(test)]
 mod tests {
@@ -357,6 +603,7 @@ mod tests {
                         }
                     }
                 }
+                WeightFormat::Gguf { .. } => unreachable!(),
             }
         }
         DirectWeight {
@@ -408,6 +655,7 @@ mod tests {
                 .to_f32();
                 d as f64 * scale as f64 * q as f64
             }
+            WeightFormat::Gguf { .. } => unreachable!(),
         }
     }
 

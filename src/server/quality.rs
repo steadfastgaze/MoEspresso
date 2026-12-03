@@ -12,14 +12,17 @@ use serde_json::{Value, json};
 
 use super::stream::ResponseShaper;
 use crate::engine::Engine;
+use crate::generation::{FinishReason, GenerationOptions, generate};
 use crate::package::Package;
 use crate::routing::RoutingMode;
+use crate::sampling::SamplingOptions;
 use crate::tokenizer::{ChatOptions, TextTokenizer};
 
 const VOCABULARY: usize = 248_320;
 const DEFAULT_PREFILL: usize = 512;
 const LONG_FRONTIERS: [usize; 7] = [2047, 2048, 2049, 8447, 8448, 8449, 10240];
 const GENERATION_LIMIT: usize = 96;
+const GGUF_CONTEXT: usize = 2048;
 
 struct QualityPrefill {
     candidate: usize,
@@ -74,6 +77,17 @@ struct Recipe {
     prefill: usize,
     context: usize,
     cases: Vec<Case>,
+}
+
+fn recipe_package_identity(artifact_id: &str, digest: [u8; 32], gguf: bool) -> String {
+    if !gguf {
+        return artifact_id.to_owned();
+    }
+    let fingerprint = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("gguf-source-v1:{fingerprint}:{artifact_id}")
 }
 
 fn check_recipe(
@@ -408,6 +422,45 @@ fn generate_and_grade(
     grade(generation, &tokenizer.decode(&output, false)?, stopped)
 }
 
+/// Grade one greedy speculative generation and return its verify rounds.
+fn speculate_and_grade(
+    engine: &mut Engine,
+    tokenizer: &TextTokenizer,
+    generation: &Generation,
+    mode: RoutingMode,
+) -> Result<u64> {
+    let mut output = String::new();
+    let stats = generate(
+        engine,
+        tokenizer,
+        &generation.prompt,
+        GenerationOptions {
+            max_tokens: GENERATION_LIMIT,
+            max_context: GGUF_CONTEXT,
+            decode_mode: mode,
+            sampling: SamplingOptions {
+                temperature: 0.0,
+                top_p: 1.0,
+                min_p: 0.0,
+                top_k: 0,
+                presence_penalty: 0.0,
+                presence_context_size: 0,
+            },
+            seed: 0,
+            speculate: true,
+            exact_speculation: false,
+        },
+        |text| {
+            output.push_str(text);
+            Ok(())
+        },
+        || false,
+    )?;
+    let stopped = matches!(stats.finish, FinishReason::StopToken(_));
+    grade(generation, &output, stopped)?;
+    Ok(stats.speculation.0)
+}
+
 fn decode_rows(bytes: &[u8], count: usize, width: usize) -> Result<Vec<Vec<u16>>> {
     let expected = count
         .checked_mul(width)
@@ -476,7 +529,11 @@ fn run(long: bool) -> Result<()> {
     };
     let recipe = Recipe {
         version: 1,
-        package: package.artifact_id.clone(),
+        package: recipe_package_identity(
+            &package.artifact_id,
+            package.manifest_digest(),
+            package.gguf_model().is_some(),
+        ),
         capacity,
         routing: if capacity == 512 {
             "unbiased"
@@ -612,6 +669,92 @@ fn run(long: bool) -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires MOESPRESSO_TEST_PACKAGE and exclusive GPU ownership"]
+fn gguf_speculative_answers_and_tools() -> Result<()> {
+    let package = Package::open(
+        std::env::var_os("MOESPRESSO_TEST_PACKAGE")
+            .context("MOESPRESSO_TEST_PACKAGE is required")?,
+    )?;
+    let tokenizer = TextTokenizer::load(&package)?;
+    let cases = short_cases(&tokenizer)?;
+    for (capacity, mode) in [(512, RoutingMode::Unbiased), (128, RoutingMode::CachePrior)] {
+        let mut engine =
+            Engine::load_with_prefill_capacity(&package, capacity, GGUF_CONTEXT, DEFAULT_PREFILL)?;
+        engine.enable_speculation(&package)?;
+        let mut rounds = 0;
+        for case in &cases {
+            let generation = case
+                .generation
+                .as_ref()
+                .context("short case has no generation contract")?;
+            rounds += speculate_and_grade(&mut engine, &tokenizer, generation, mode)
+                .with_context(|| format!("{} speculative check at {capacity}", case.name))?;
+            println!("speculative check passed: {} at {capacity}", case.name);
+        }
+        ensure!(rounds > 0, "no verified round ran at capacity {capacity}");
+    }
+    Ok(())
+}
+
+/// Serial decode is the reference, and prefill windows of the same widths are
+/// the control, since batched and single-token kernels already differ slightly.
+#[test]
+#[ignore = "requires MOESPRESSO_TEST_PACKAGE and exclusive GPU ownership"]
+fn gguf_verified_rows_stay_as_close_to_decode_as_prefill() -> Result<()> {
+    let package = Package::open(
+        std::env::var_os("MOESPRESSO_TEST_PACKAGE")
+            .context("MOESPRESSO_TEST_PACKAGE is required")?,
+    )?;
+    let tokenizer = TextTokenizer::load(&package)?;
+    let tokens = long_cases(&tokenizer)?
+        .swap_remove(0)
+        .tokens
+        .into_iter()
+        .take(GGUF_CONTEXT - 8)
+        .collect::<Vec<_>>();
+    let prefix = tokens.len() - 128;
+    let mut engine =
+        Engine::load_with_prefill_capacity(&package, 512, GGUF_CONTEXT, DEFAULT_PREFILL)?;
+    let mode = RoutingMode::Unbiased;
+    let mut start = || -> Result<_> {
+        let mut session = engine.start_session()?;
+        for chunk in tokens[..prefix].chunks(DEFAULT_PREFILL) {
+            engine.prefill_chunk(chunk, &mut session)?;
+        }
+        Ok(session)
+    };
+    let (mut serial, mut batched, mut verified) = (start()?, start()?, start()?);
+    let (mut reference, mut control, mut candidate) = (Vec::new(), Vec::new(), Vec::new());
+    let mut targets = Vec::new();
+    let mut consumed = prefix;
+    while consumed + 3 < tokens.len() {
+        // Widths alternate so rounds cross every index group position.
+        let width = 2 + consumed % 2;
+        let round = &tokens[consumed..consumed + width];
+        for &token in round {
+            engine.step(token, mode, &mut serial)?;
+        }
+        engine.prefill_chunk(round, &mut batched)?;
+        engine.verify_rows(round, mode, &mut verified)?;
+        consumed += width;
+        reference.push(serial.last_logits_bf16()?.to_vec());
+        control.push(batched.last_logits_bf16()?.to_vec());
+        candidate.push(engine.verified_logits_bf16(width - 1)?);
+        targets.push(tokens[consumed]);
+    }
+    let prefill = difference(&control, &reference, &targets)?;
+    let verification = difference(&candidate, &reference, &targets)?;
+    println!("prefill against decode: {prefill:?}");
+    println!("verification against decode: {verification:?}");
+    ensure!(
+        verification.maximum_row_rms <= prefill.maximum_row_rms * 1.1
+            && verification.mean_nll_increase <= prefill.mean_nll_increase + 0.01,
+        "verified rows drifted further from decode than prefill rows"
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires an explicitly selected real package and quality baseline"]
 fn short() -> Result<()> {
     run(false)
@@ -717,6 +860,40 @@ fn synthetic_recipe(prefill: usize) -> Recipe {
             generation: None,
         }],
     }
+}
+
+#[test]
+fn native_quality_package_identity_is_the_artifact_name() -> Result<()> {
+    let reference = synthetic_recipe(512);
+    for digest in [[0u8; 32], [0xff; 32]] {
+        let mut candidate = synthetic_recipe(512);
+        candidate.package = recipe_package_identity(&reference.package, digest, false);
+        assert_eq!(
+            serde_json::to_vec(&candidate)?,
+            serde_json::to_vec(&reference)?
+        );
+        check_recipe(&candidate, &reference, None)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn gguf_quality_package_identity_refuses_same_name_with_another_source() -> Result<()> {
+    let name = "Qwen model";
+    let mut reference = synthetic_recipe(512);
+    reference.package = recipe_package_identity(name, [1; 32], true);
+    assert_eq!(
+        reference.package,
+        format!("gguf-source-v1:{}:{name}", "01".repeat(32))
+    );
+    let mut candidate = synthetic_recipe(512);
+    candidate.package = recipe_package_identity(name, [1; 32], true);
+    check_recipe(&candidate, &reference, None)?;
+    candidate.package = recipe_package_identity(name, [2; 32], true);
+    assert!(check_recipe(&candidate, &reference, None).is_err());
+    candidate.package = name.into();
+    assert!(check_recipe(&candidate, &reference, None).is_err());
+    Ok(())
 }
 
 #[test]

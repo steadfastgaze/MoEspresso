@@ -478,7 +478,7 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "moespresso"
-version = "4.0.0"
+version = "4.1.0"
 dependencies = [
  "anyhow",
  "half",

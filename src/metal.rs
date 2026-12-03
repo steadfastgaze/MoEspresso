@@ -24,6 +24,8 @@ use objc2_metal::{
 
 mod residency;
 pub(crate) use residency::PrefillResidencyGuard;
+#[cfg(test)]
+pub(crate) mod testing;
 
 static NEXT_OWNER_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -269,10 +271,6 @@ impl Metal {
     #[cfg(test)]
     pub(crate) fn test_fail_completed_command_after(&self, skip: usize) -> Result<TestFaultGuard> {
         self.0.faults.arm(TestFaultKind::CompletedCommand, skip)
-    }
-
-    pub(crate) fn device_name(&self) -> String {
-        self.0.device.name().to_string()
     }
 
     /// Query owned requested bytes and current device counters. This does not
@@ -579,6 +577,7 @@ impl Buffer {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn shares_allocation(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }
@@ -687,7 +686,8 @@ impl Buffer {
         Ok(())
     }
 
-    fn check_host_access(&self, offset: usize, len: usize) -> Result<()> {
+    /// Validate an unreserved host-access span without copying its contents.
+    pub(crate) fn check_host_access(&self, offset: usize, len: usize) -> Result<()> {
         if self.0.reserved_by.get() != 0 {
             bail!("Metal buffer is reserved by a command batch");
         }
@@ -1002,6 +1002,15 @@ impl InFlight {
         self.finish()
     }
 
+    fn spin(&self) {
+        while !matches!(
+            self.command.status(),
+            MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+        ) {
+            std::thread::yield_now();
+        }
+    }
+
     fn finish(&mut self) -> Result<()> {
         if self.finished {
             return Ok(());
@@ -1192,6 +1201,33 @@ impl Stream {
         result
     }
 
+    /// Poll work the host needs back soon, because a blocking wait sleeps the
+    /// thread and a verified round repeats that wake up to 49 times. Work behind
+    /// an unreleased publication cannot finish, so it is left to the ordinary
+    /// wait.
+    fn spin_pending(&self, count: usize) {
+        if self.publication_gates.iter().all(|gate| gate.reached()) {
+            self.pending.iter().take(count).for_each(InFlight::spin);
+        }
+    }
+
+    /// `wait_through` for work shorter than a thread wake.
+    pub(crate) fn spin_through(&mut self, marker: Completion) -> Result<()> {
+        validate_completion(self.owner, self.submitted, marker)?;
+        self.spin_pending(usize::try_from(
+            marker.sequence.saturating_sub(self.retired),
+        )?);
+        self.wait_through(marker)
+    }
+
+    /// `wait` for work shorter than a thread wake.
+    pub(crate) fn spin(&mut self) -> Result<()> {
+        if self.flush().is_ok() {
+            self.spin_pending(self.pending.len());
+        }
+        self.wait()
+    }
+
     /// Complete every submitted command, including after an earlier failure.
     pub fn wait(&mut self) -> Result<()> {
         if self.publication_gates.iter().any(|gate| !gate.reached()) {
@@ -1220,7 +1256,51 @@ mod tests {
     use std::ptr;
     use std::rc::Rc;
 
+    use anyhow::{Context, Result};
+
     use super::{Binding, BufferAccounting, Metal};
+
+    #[test]
+    fn spinning_retires_submitted_work_like_waiting() -> Result<()> {
+        let metal = Metal::new()?;
+        let mark = metal.compile_msl(
+            "#include <metal_stdlib>\nusing namespace metal; kernel void mark(device uint* word [[buffer(0)]]) { word[0] += 1; }",
+            "mark",
+        )?;
+        let output = metal.shared_buffer(4)?;
+        output.write_bytes(0, &0u32.to_le_bytes())?;
+        let mut stream = metal.stream()?;
+        let binding = Binding {
+            buffer: &output,
+            offset: 0,
+        };
+        // SAFETY: One thread updates the buffer's only word.
+        unsafe { stream.batch()?.dispatch_1d(&mark, &[binding], 1, 1)? };
+        let marker = stream.flush_marked()?;
+        stream.spin_through(marker)?;
+        // SAFETY: One thread updates the buffer's only word.
+        unsafe { stream.batch()?.dispatch_1d(&mark, &[binding], 1, 1)? };
+        stream.spin()?;
+        let mut word = [0; 4];
+        output.read_bytes(0, &mut word)?;
+        assert_eq!(u32::from_le_bytes(word), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn spinning_fails_instead_of_hanging_behind_an_unreleased_publication() -> Result<()> {
+        let metal = Metal::new()?;
+        let publication = metal.shared_event()?.point(1)?;
+        let mut stream = metal.stream()?;
+        stream.wait_for_publication(&publication)?;
+        stream.flush()?;
+        let error = stream.spin().err().context("gated stream completed")?;
+        assert_eq!(
+            error.to_string(),
+            "cannot complete a stream with unresolved expert publication"
+        );
+        Ok(())
+    }
 
     const CACHE_SOURCE: &str = "#include <metal_stdlib>\nusing namespace metal;\nkernel void first(device uint* out [[buffer(0)]]) { out[0] = 1; }\nkernel void second(device uint* out [[buffer(0)]]) { out[0] = 2; }";
 

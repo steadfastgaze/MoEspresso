@@ -12,8 +12,11 @@ use crate::kvarn::{
     TOKEN_BYTES, partition,
 };
 use crate::model::{MixerKind, QwenConfig};
-use crate::package::{Package, Projection, WeightFormat};
+use crate::package::{DirectHeader, Package, Projection, WeightFormat};
 use crate::qsa_index::{COMPRESS_RATIO, INDEX_WIDTH};
+
+#[cfg(test)]
+mod prefill_tests;
 
 const GENERATION_VOCABULARY: u64 = 248_320;
 pub(crate) const DEVICE_GREEDY_REQUESTED_BYTES: u64 = 2 * GENERATION_VOCABULARY
@@ -36,12 +39,17 @@ const ORDINARY_CORE_BUFFER_BYTES: u64 = 88_946_110
     + SAMPLING_PREPARATION_DEVICE_BYTES // lazy same-device stochastic reductions
     + SAMPLING_HOST_WORKSPACE_BYTES // ID-only sampler and preparation host scratch
     + 481_318 // PLE device weights, scratch and alternate history
+    + 71_680 * 4 // retained PLE FP32 host parameter values
     + 12 * (24 * 64 * 258 * 4 + 4) // online QSA partials and guarded count
     + 12 * (12_607 + 262_144) // reusable index scratch at maximum model context
     + 2 * GENERATION_VOCABULARY // optional cached Session host row
     + 48 * (1_024 + 2_048 + 40 + 20 + 4) // persistent per-layer decode router
     + 48 * 92 // bounded decode mailboxes and publication flags
     + DEVICE_SEAL_WORKSPACE_BYTES as u64; // one encoder-owned seal workspace
+
+const NATIVE_EXPERT_CORE_BYTES: u64 = 233_588 + 3 * 32;
+const GGUF_EXPERT_CORE_BYTES: u64 = 189_556 + 2_176 + 4;
+const GGUF_MLP_PREFILL_EXTRA_PER_ROW: usize = 10 * (640 * 2 + 2560 * 2 + 640 * 4);
 // Device index state keeps a full pending group and a nonempty compressed
 // allocation even before a complete group exists. Logical payload accounting
 // is separate, so retain this small conservative capacity allowance per layer.
@@ -51,6 +59,7 @@ const QSA_DEVICE_INDEX_FIXED_CAPACITY_BYTES: u64 =
 /// Requested bytes for the engine-owned capacity-512 prefill workspace.
 /// All operator workspaces coexist even when the caller submits fewer rows.
 /// Prefill construction checks this inventory against its actual buffers.
+#[cfg(test)]
 pub(crate) fn native_prefill_workspace_bytes(context: usize) -> Result<usize> {
     native_prefill_workspace_bytes_for_capacity(context, crate::prefill_capacity::DEFAULT_ROWS)
 }
@@ -64,18 +73,19 @@ pub(crate) fn native_prefill_workspace_bytes_for_capacity(
         (1..=262_144).contains(&context),
         "prefill workspace context is invalid"
     );
-    // Dense scratch is a maximum over every supported width. Both wider
+    // Dense scratch is a maximum over every supported width. Wider
     // workspaces peak at 1024 rows because the router then uses split-K.
     let dense = match capacity {
         512 => 2_097_152,
-        2048 | 4096 => 4_194_304,
+        2048 | 4096 | 8192 => 4_194_304,
         _ => unreachable!("validated prefill capacity"),
     };
     let fixed = capacity * 42_248 + 2 // HC transient
         + capacity * 51_216 // two HC result sets
         + capacity * 124_384 + 61_444 // GDN and one convolution spare
         + dense
-        + capacity * 94_610 + (512 + (capacity * 10).div_ceil(8)) * 12 + 4 // MLP
+        + capacity * 94_610 + (512 + (capacity * 10).div_ceil(8)) * 12 + 4
+        + 512 * 4 // shared immutable prefill routing hints
         + capacity * 92_160; // PLE
     let projection =
         capacity * 2 * (640 + 12288 + 512 + 512 + 64 + 64 + 512 + 128 + 6144 + 6144 + 512);
@@ -84,8 +94,83 @@ pub(crate) fn native_prefill_workspace_bytes_for_capacity(
         + 64 * 512 * 4 // one selected-group row per query in a 64-row tile
         + 64 * (context / COMPRESS_RATIO).max(1) * 4;
     let gathered = 64 * (2 * (2 * 2051 * 256 * 2) + 2051);
-    let attention = 64 * 2051 + 64 * 4 + 24 * 64 * 258 * 4 + 4 + capacity * (6144 + 2560) * 2;
+    let attention =
+        capacity.max(64) * (2051 + 4) + 24 * 64 * 258 * 4 + 4 + capacity * (6144 + 2560) * 2;
     Ok(fixed + projection + index + gathered + attention)
+}
+
+/// Fixed Qwen prefill buffers and dense scratch selected from source headers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PrefillWorkspaceLayout {
+    gguf: bool,
+    dense: [usize; 4],
+}
+
+impl PrefillWorkspaceLayout {
+    const NATIVE: Self = Self {
+        gguf: false,
+        dense: [2_097_152, 4_194_304, 4_194_304, 4_194_304],
+    };
+
+    pub(crate) fn from_package(package: &Package) -> Result<Self> {
+        Self::from_headers(&package.direct_headers()?, package.gguf_model().is_some())
+    }
+
+    fn from_headers(headers: &[DirectHeader], gguf: bool) -> Result<Self> {
+        let mut geometries = Vec::new();
+        for header in headers {
+            // The terminal residual and vocabulary head use one-row decode.
+            if header.shape.len() != 2 || !header.module_path.starts_with("layers.") {
+                continue;
+            }
+            let geometry = crate::kquant::DenseGeometry::from_header(header)?;
+            if !geometries.contains(&geometry) {
+                geometries.push(geometry);
+            }
+        }
+        ensure!(
+            !geometries.is_empty(),
+            "prefill has no dense matrix geometry"
+        );
+        let mut dense = [4; 4];
+        for (index, capacity) in [512, 2048, 4096, 8192].into_iter().enumerate() {
+            for geometry in &geometries {
+                for rows in 1..=capacity {
+                    dense[index] = dense[index].max(
+                        crate::dense_batch::DenseBatchPlan::new(*geometry, rows)?.scratch_bytes(),
+                    );
+                }
+            }
+        }
+        Ok(Self { gguf, dense })
+    }
+
+    pub(crate) fn is_gguf(self) -> bool {
+        self.gguf
+    }
+
+    pub(crate) fn requested_bytes(self, context: usize, capacity: usize) -> Result<usize> {
+        crate::prefill_capacity::validate_capacity(capacity)?;
+        let index = match capacity {
+            512 => 0,
+            2048 => 1,
+            4096 => 2,
+            8192 => 3,
+            _ => unreachable!(),
+        };
+        let original = native_prefill_workspace_bytes_for_capacity(context, capacity)?;
+        original
+            .checked_sub(Self::NATIVE.dense[index])
+            .and_then(|bytes| bytes.checked_add(self.dense[index]))
+            .and_then(|bytes| {
+                bytes.checked_add(if self.gguf {
+                    capacity * GGUF_MLP_PREFILL_EXTRA_PER_ROW
+                } else {
+                    0
+                })
+            })
+            .context("prefill workspace byte size overflow")
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -95,6 +180,8 @@ pub struct DirectPayloadBytes {
     pub matrix_packed_bytes: u64,
     pub auxiliary_count: usize,
     pub auxiliary_bytes: u64,
+    /// Resident small-parameter bytes beyond source wires and native duplicates.
+    pub resident_parameter_extra_bytes: u64,
     /// Largest single direct tensor payload returned by the package reader.
     pub largest_direct_payload_bytes: u64,
 }
@@ -133,9 +220,13 @@ pub struct GrowingSessionPayloadBytes {
     pub total_logical_bytes: u64,
 }
 
-/// Package-backed byte inventory. It does not include decoded scratch,
-/// lookup tables, allocator rounding or host copies. Growing body/index payload
-/// is available separately at a requested frontier.
+/// Draft and verification working buffers beyond weights, session state and
+/// rollback copies, measured at about 8.8 MiB on the Q2 GGUF.
+const SPECULATION_SCRATCH_BYTES: u64 = 16 << 20;
+
+/// Header-derived inventory of package payload and resident parameters, which
+/// keeps source lengths separate from extra raw parameter storage. Growing
+/// body/index payload is available separately at a requested frontier.
 pub struct PackageFootprint {
     pub artifact_id: String,
     pub direct: DirectPayloadBytes,
@@ -146,6 +237,8 @@ pub struct PackageFootprint {
     max_expert_slots: usize,
     max_context_tokens: usize,
     qsa_layers: usize,
+    prefill_layout: PrefillWorkspaceLayout,
+    prediction_payload_bytes: u64,
 }
 
 /// Trusted inputs for a bounded routed-expert pool calculation. All byte
@@ -182,6 +275,46 @@ pub struct CapacityPlan {
     pub remaining_budget_bytes: u64,
 }
 
+/// Smallest bounded expert pool that adaptive memory manages. A smaller pool
+/// keeps its admitted capacity for as long as the process runs.
+pub const ADAPTIVE_FLOOR_SLOTS: usize = 64;
+
+/// Speculative decoding as automatic admission decides it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Speculation {
+    /// Draft, with `reserve_bytes` withheld from every budget.
+    On { reserve_bytes: u64 },
+    /// Do not draft, because it was declined or the package has no prediction
+    /// block.
+    Off,
+    /// Default drafting was dropped because its reserve left `slots` below the
+    /// adaptive floor, or left no admissible pool at all.
+    BelowFloor {
+        reserve_bytes: u64,
+        slots: Option<usize>,
+    },
+}
+
+impl Speculation {
+    pub fn enabled(self) -> bool {
+        matches!(self, Self::On { .. })
+    }
+
+    pub fn reserve_bytes(self) -> u64 {
+        match self {
+            Self::On { reserve_bytes } => reserve_bytes,
+            Self::Off | Self::BelowFloor { .. } => 0,
+        }
+    }
+}
+
+/// Default drafting rule of automatic admission: the package needs a prediction
+/// block, and the pool planned after the draft reserve has to reach the
+/// adaptive floor so that it can still grow.
+pub fn speculates_by_default(has_prediction_block: bool, slots_after_reserve: usize) -> bool {
+    has_prediction_block && slots_after_reserve >= ADAPTIVE_FLOOR_SLOTS
+}
+
 /// Immutable serving commitments from the initial bounded-pool admission.
 /// Capacity changes credit or charge weights while context, caches,
 /// workspaces and retained tables remain reserved at their admitted limits.
@@ -196,6 +329,7 @@ pub struct ExpertCapacityControlBudget {
     replacement_address_table_overlap_bytes: u64,
     process_overhead_allowance_bytes: u64,
     operating_growth: bool,
+    prefill_layout: PrefillWorkspaceLayout,
 }
 
 impl ExpertCapacityControlBudget {
@@ -266,6 +400,7 @@ impl ExpertCapacityControlBudget {
             replacement_address_table_overlap_bytes,
             process_overhead_allowance_bytes: estimate.driver_allocator_allowance_bytes,
             operating_growth: false,
+            prefill_layout: footprint.prefill_layout,
         })
     }
 
@@ -308,6 +443,10 @@ impl ExpertCapacityControlBudget {
         ensure!(
             footprint.packed_expert_bytes_per_uniform_slot == self.packed_expert_bytes_per_slot,
             "phase package differs from admitted expert credit"
+        );
+        ensure!(
+            footprint.prefill_layout == self.prefill_layout,
+            "phase prefill layout differs from admission"
         );
         let old = footprint.estimate_fixed_capacity_prefill(
             context,
@@ -368,7 +507,7 @@ impl ExpertCapacityControlBudget {
             (64..=self.maximum_capacity).contains(&capacity),
             "phase expert capacity is outside its extent"
         );
-        let scratch = native_prefill_workspace_bytes_for_capacity(context, current_rows)? as u64;
+        let scratch = self.prefill_layout.requested_bytes(context, current_rows)? as u64;
         let nonexpert = self
             .initial_serving_peak_bytes
             .checked_sub(mul(&[
@@ -445,7 +584,8 @@ impl ExpertCapacityControlBudget {
                 .checked_sub(admitted_expert_surplus)
                 == Some(self.initial_serving_peak_bytes)
                 && footprint.packed_expert_bytes_per_uniform_slot
-                    == self.packed_expert_bytes_per_slot,
+                    == self.packed_expert_bytes_per_slot
+                && footprint.prefill_layout == self.prefill_layout,
             "expert operating commitments differ from startup admission"
         );
         let operating = footprint.estimate_ordinary_path_with_prefill_capacity(
@@ -514,6 +654,10 @@ impl ExpertCapacityControlBudget {
             footprint.packed_expert_bytes_per_uniform_slot == self.packed_expert_bytes_per_slot
                 && self.packed_expert_bytes_per_slot > 0,
             "expert capacity control weight credit differs from serving package"
+        );
+        ensure!(
+            footprint.prefill_layout == self.prefill_layout,
+            "prefill layout differs from serving admission"
         );
         let actual_metadata = footprint.expert_storage_metadata_bytes(self.initial_capacity)?;
         let ready_bytes = mul(&[u64::try_from(footprint.expert_layers.len())?, 4])?;
@@ -666,6 +810,8 @@ pub enum OrdinaryMemoryPhase {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OrdinaryPathEstimate {
     pub direct_wire_payload_bytes: u64,
+    /// Runtime promotion and duplicate parameter storage beyond source wires.
+    pub resident_parameter_extra_bytes: u64,
     pub expert_stream_payload_at_ceiling_bytes: u64,
     /// Persistent chunk address and publication buffers. Bounded admission
     /// reserves the complete bounded table extent; suffix release retains the
@@ -703,6 +849,7 @@ impl OrdinaryPathEstimate {
     fn phase_component_sums(&self) -> Result<[(OrdinaryMemoryPhase, u64); 3]> {
         let common = sum(&[
             self.direct_wire_payload_bytes,
+            self.resident_parameter_extra_bytes,
             self.expert_stream_payload_at_ceiling_bytes,
             self.expert_storage_metadata_reserve_bytes,
             self.uncounted_core_reserve_bytes,
@@ -882,22 +1029,23 @@ fn config_number(config: &Value, field: &str) -> Result<u64> {
         .with_context(|| format!("missing validated memory geometry {field}"))
 }
 
-fn direct_payload(package: &Package, config: &Value) -> Result<DirectPayloadBytes> {
+fn direct_payload(headers: &[DirectHeader], config: &Value) -> Result<DirectPayloadBytes> {
     let mut result = DirectPayloadBytes {
         embedding_cpu_bytes: 0,
         matrix_count: 0,
         matrix_packed_bytes: 0,
         auxiliary_count: 0,
         auxiliary_bytes: 0,
+        resident_parameter_extra_bytes: 0,
         largest_direct_payload_bytes: 0,
     };
     let mut embeddings = 0;
-    for header in package.direct_headers()? {
+    for header in headers {
         let bytes = u64::try_from(header.bytes)?;
         result.largest_direct_payload_bytes = result.largest_direct_payload_bytes.max(bytes);
         if header.module_path == "embedding" {
             ensure!(
-                header.format == WeightFormat::Q8_0
+                header.format.is_dense_storage(WeightFormat::Q8_0)
                     && header.shape
                         == [
                             usize::try_from(config_number(config, "vocab_size")?)?,
@@ -913,6 +1061,37 @@ fn direct_payload(package: &Package, config: &Value) -> Result<DirectPayloadByte
         } else {
             result.auxiliary_count += 1;
             result.auxiliary_bytes = add(result.auxiliary_bytes, bytes)?;
+            if let WeightFormat::Gguf { codec, .. } = header.format {
+                ensure!(
+                    matches!(
+                        codec,
+                        crate::ggml::Codec::F32
+                            | crate::ggml::Codec::F16
+                            | crate::ggml::Codec::Bf16
+                    ),
+                    "small GGUF parameter requires raw storage"
+                );
+                let count = header
+                    .shape
+                    .iter()
+                    .try_fold(1u64, |count, &axis| mul(&[count, u64::try_from(axis)?]))?;
+                let promoted = mul(&[count, 4])?;
+                let expansion = promoted
+                    .checked_sub(bytes)
+                    .context("GGUF parameter exceeds its promoted storage")?;
+                // The native core already charges the duplicate BF16 PLE
+                // device parameters and retained FP32 values, but GGUF widens
+                // that duplicate.
+                let duplicate = if header.module_path.starts_with("layers.1.ple.") {
+                    mul(&[count, 2])?
+                } else {
+                    0
+                };
+                result.resident_parameter_extra_bytes = add(
+                    result.resident_parameter_extra_bytes,
+                    add(expansion, duplicate)?,
+                )?;
+            }
         }
     }
     ensure!(embeddings == 1, "package requires one embedding parameter");
@@ -1084,6 +1263,7 @@ fn runtime_workspaces(
     rows: usize,
     capacity: usize,
     largest_expert_row: u64,
+    gguf: bool,
 ) -> Result<Vec<OrdinaryWorkspaceBytes>> {
     let row_workspace = expert_reader_workspace_bytes(largest_expert_row, capacity)?;
     let qsa_layers = 12u64;
@@ -1122,11 +1302,20 @@ fn runtime_workspaces(
     } else {
         1
     };
-    let mlp_metal_per_layer = sum(&[
-        2_048,                                      // immutable route slot map
-        mul(&[16, u64::try_from(source_groups)?])?, // packed schedule dimensions
-        if bounded { mul(&[80, r])? } else { 0 },   // sorted IDs and original pairs
-    ])?;
+    let mlp_metal_per_layer = if gguf {
+        // Routing retains its first map and every packed group uploads another,
+        // so charge all groups even when a bounded wait retires earlier maps.
+        sum(&[
+            mul(&[2_048, u64::try_from(source_groups + 1)?])?,
+            if bounded { mul(&[40, r])? } else { 0 }, // original pair order
+        ])?
+    } else {
+        sum(&[
+            2_048,                                      // immutable route slot map
+            mul(&[16, u64::try_from(source_groups)?])?, // packed schedule dimensions
+            if bounded { mul(&[80, r])? } else { 0 },   // sorted IDs and original pairs
+        ])?
+    };
     let metal = add(qsa_metal, mul(&[layers, mlp_metal_per_layer])?)?;
 
     // The initial embedding vector remains in scope through the chunk.
@@ -1241,12 +1430,15 @@ impl PackageFootprint {
         ])
     }
 
-    /// Read the package manifest and safetensors headers without reading weight
-    /// payloads or creating a Metal device.
+    /// Read package or GGUF tensor headers without reading weight payloads or
+    /// creating a Metal device.
     pub fn from_package(package: &Package) -> Result<Self> {
         let model = QwenConfig::from_package(package)?;
         let config = &package.architecture()["config"];
-        let direct = direct_payload(package, config)?;
+        let headers = package.direct_headers()?;
+        let direct = direct_payload(&headers, config)?;
+        let prefill_layout =
+            PrefillWorkspaceLayout::from_headers(&headers, package.gguf_model().is_some())?;
         let max_expert_slots = usize::try_from(config_number(config, "num_experts")?)?;
         let (expert_layers, packed_expert_bytes_per_uniform_slot, full_expert_bundle_payload_bytes) =
             expert_payload(package, model.layers.len(), max_expert_slots)?;
@@ -1256,6 +1448,17 @@ impl PackageFootprint {
             .iter()
             .filter(|&&kind| kind == MixerKind::Qsa)
             .count();
+        let prediction_payload_bytes = package.gguf_model().map_or(0, |model| {
+            let direct: usize = model
+                .prediction_parameters
+                .values()
+                .map(|parameter| parameter.bytes())
+                .sum();
+            let experts = model.prediction_experts.as_ref().map_or(0, |experts| {
+                experts.bytes_per_expert.iter().sum::<usize>() * max_expert_slots
+            });
+            (direct + experts) as u64
+        });
         Ok(Self {
             artifact_id: package.artifact_id.clone(),
             direct,
@@ -1266,7 +1469,37 @@ impl PackageFootprint {
             max_expert_slots,
             max_context_tokens: model.max_positions,
             qsa_layers,
+            prefill_layout,
+            prediction_payload_bytes,
         })
+    }
+
+    /// Bytes speculation adds to an admitted engine: draft weights, one more
+    /// sparse-attention layer of session state at the context limit, the
+    /// rollback copies of each GDN layer, and scratch.
+    pub fn speculation_reserve_bytes(&self, context_limit: usize) -> Result<u64> {
+        ensure!(
+            self.prediction_payload_bytes > 0,
+            "package has no prediction block"
+        );
+        let layers = u64::try_from(self.qsa_layers)?;
+        let session = self
+            .growing_session_payload_at_frontier(context_limit)?
+            .total_logical_bytes
+            .checked_add(self.fixed_session.qsa_sink_kv_bf16)
+            .and_then(|bytes| bytes.checked_add(self.fixed_session.qsa_tail_kv_bf16))
+            .context("draft session byte count overflow")?
+            .div_ceil(layers);
+        let gdn_layers = u64::try_from(self.expert_layers.len() - self.qsa_layers)?;
+        let rollback = mul(&[
+            gdn_layers,
+            2 * crate::gdn_batch::RECURRENT_BYTES as u64 + crate::gdn_batch::CONV_BYTES as u64,
+        ])?;
+        self.prediction_payload_bytes
+            .checked_add(session)
+            .and_then(|bytes| bytes.checked_add(rollback))
+            .and_then(|bytes| bytes.checked_add(SPECULATION_SCRATCH_BYTES))
+            .context("speculation reserve overflow")
     }
 
     /// Logical occupied KVarN body records and QSA index words at `frontier`.
@@ -1300,6 +1533,13 @@ impl PackageFootprint {
             (10..=self.max_expert_slots.min(512)).contains(&initial_capacity),
             "expert metadata capacity differs from engine range"
         );
+        if self.prefill_layout.gguf {
+            let slots = if initial_capacity == 512 { 512 } else { 511 };
+            return mul(&[
+                add(mul(&[slots, 3, 8])?, 4)?,
+                u64::try_from(self.expert_layers.len())?,
+            ]);
+        }
         if initial_capacity == 512 {
             return Ok(0);
         }
@@ -1307,6 +1547,20 @@ impl PackageFootprint {
             add(mul(&[511, 18, 8])?, 4)?,
             u64::try_from(self.expert_layers.len())?,
         ])
+    }
+
+    fn core_reserve_bytes(&self) -> Result<u64> {
+        if self.prefill_layout.gguf {
+            let layers = u64::try_from(self.expert_layers.len())?;
+            let native = mul(&[layers, NATIVE_EXPERT_CORE_BYTES])?;
+            let gguf = mul(&[layers, GGUF_EXPERT_CORE_BYTES])?;
+            ORDINARY_CORE_BUFFER_BYTES
+                .checked_sub(native)
+                .and_then(|bytes| bytes.checked_add(gguf))
+                .context("GGUF core reserve size overflow")
+        } else {
+            Ok(ORDINARY_CORE_BUFFER_BYTES)
+        }
     }
 
     /// Plan only an explicitly budgeted ordinary CLI path. This accounts for
@@ -1381,7 +1635,7 @@ impl PackageFootprint {
                     context_limit,
                     max_prefill_rows: context_limit.min(512),
                     candidate_slot_ceiling,
-                    uncounted_core_reserve_bytes: ORDINARY_CORE_BUFFER_BYTES,
+                    uncounted_core_reserve_bytes: self.core_reserve_bytes()?,
                     vec_spare_growth_overlap_reserve_bytes: Some(
                         self.ordinary_vec_overlap_at_context(context_limit, full_resident)?,
                     ),
@@ -1415,6 +1669,69 @@ impl PackageFootprint {
             user_memory_limit_bytes,
         )?;
         Ok((estimate, plan))
+    }
+
+    /// Plan ordinary capacity and decide speculative decoding with it. A
+    /// request for or against drafting is followed as given. Without one, a
+    /// package with a prediction block drafts when the pool planned after the
+    /// draft reserve reaches the adaptive floor. A pool below that floor could
+    /// never grow, so capacity is planned again without the reserve and
+    /// drafting stays off.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_ordinary_capacity_with_speculation(
+        &self,
+        context_limit: usize,
+        process_budget_bytes: u64,
+        user_memory_limit_bytes: u64,
+        process_overhead_allowance_bytes: u64,
+        prefix_retained_budget_bytes: u64,
+        disk_snapshot_overlap_bytes: u64,
+        requested: Option<bool>,
+    ) -> Result<(OrdinaryPathEstimate, CapacityPlan, Speculation)> {
+        let plan = |reserve_bytes: u64| {
+            let after_reserve = |bytes: u64| {
+                bytes
+                    .checked_sub(reserve_bytes)
+                    .context("memory budget cannot hold the speculative draft block")
+            };
+            self.plan_ordinary_capacity_with_cache_budgets(
+                context_limit,
+                after_reserve(process_budget_bytes)?,
+                after_reserve(user_memory_limit_bytes)?,
+                process_overhead_allowance_bytes,
+                prefix_retained_budget_bytes,
+                disk_snapshot_overlap_bytes,
+            )
+        };
+        let has_prediction_block = self.prediction_payload_bytes > 0;
+        if !requested.unwrap_or(has_prediction_block) {
+            let (estimate, capacity) = plan(0)?;
+            return Ok((estimate, capacity, Speculation::Off));
+        }
+        let reserve_bytes = self.speculation_reserve_bytes(context_limit)?;
+        let drafted = plan(reserve_bytes);
+        if requested.is_some() {
+            let (estimate, capacity) = drafted?;
+            return Ok((estimate, capacity, Speculation::On { reserve_bytes }));
+        }
+        let slots = match drafted {
+            Ok((estimate, capacity))
+                if speculates_by_default(has_prediction_block, capacity.slots) =>
+            {
+                return Ok((estimate, capacity, Speculation::On { reserve_bytes }));
+            }
+            Ok((_, capacity)) => Some(capacity.slots),
+            Err(_) => None,
+        };
+        let (estimate, capacity) = plan(0)?;
+        Ok((
+            estimate,
+            capacity,
+            Speculation::BelowFloor {
+                reserve_bytes,
+                slots,
+            },
+        ))
     }
 
     /// Account for ordinary load, prefill and one-token decode at explicit
@@ -1462,17 +1779,17 @@ impl PackageFootprint {
         crate::prefill_capacity::validate_capacity(requested_rows)?;
         ensure!(
             estimate.prefill_workspace_requested_bytes
-                == u64::try_from(native_prefill_workspace_bytes(context_limit)?)?,
+                == u64::try_from(
+                    self.prefill_layout
+                        .requested_bytes(context_limit, crate::prefill_capacity::DEFAULT_ROWS)?
+                )?,
             "prefill upgrade requires an admitted 512-row estimate"
         );
         let mut admitted_rows = crate::prefill_capacity::DEFAULT_ROWS;
         if context_limit <= crate::prefill_capacity::DEFAULT_ROWS {
             return Ok((estimate, plan, admitted_rows));
         }
-        for wider_rows in [
-            crate::prefill_capacity::AUTOMATIC_ROWS,
-            crate::prefill_capacity::MAX_ROWS,
-        ] {
+        for wider_rows in [crate::prefill_capacity::AUTOMATIC_ROWS, 4096, 8192] {
             if wider_rows > requested_rows {
                 break;
             }
@@ -1523,7 +1840,7 @@ impl PackageFootprint {
                 context_limit,
                 max_prefill_rows: context_limit.min(prefill_capacity),
                 candidate_slot_ceiling: expert_capacity,
-                uncounted_core_reserve_bytes: ORDINARY_CORE_BUFFER_BYTES,
+                uncounted_core_reserve_bytes: self.core_reserve_bytes()?,
                 vec_spare_growth_overlap_reserve_bytes: Some(
                     self.ordinary_vec_overlap_at_context(context_limit, expert_capacity == 512)?,
                 ),
@@ -1621,11 +1938,15 @@ impl PackageFootprint {
                 capacity,
                 0,
                 0,
-                sum(&[
-                    mul(&[largest_expert_projection, u64::try_from(capacity)?])?,
-                    largest_expert_projection,
-                    row_workspace,
-                ])?,
+                if self.prefill_layout.gguf {
+                    row_workspace
+                } else {
+                    sum(&[
+                        mul(&[largest_expert_projection, u64::try_from(capacity)?])?,
+                        largest_expert_projection,
+                        row_workspace,
+                    ])?
+                },
             )?;
             let candidate = larger(direct, expert);
             startup_workspace_across_candidates = Some(
@@ -1643,7 +1964,12 @@ impl PackageFootprint {
             // Split-K scratch changes discretely with row count; scanning the
             // legal widths avoids assuming the largest chunk is the peak.
             for rows in 1..=input.max_prefill_rows {
-                for stage in runtime_workspaces(rows, capacity, largest_expert_row)? {
+                for stage in runtime_workspaces(
+                    rows,
+                    capacity,
+                    largest_expert_row,
+                    self.prefill_layout.gguf,
+                )? {
                     // This independent comparison bound includes the supplied
                     // all-layer backing-growth reserve. The planner charges
                     // that reserve separately from this diagnostic field.
@@ -1681,14 +2007,12 @@ impl PackageFootprint {
             248_320 * 2,
         ])?;
         let prefill_workspace_requested_bytes = u64::try_from(
-            if prefill_capacity == crate::prefill_capacity::DEFAULT_ROWS {
-                native_prefill_workspace_bytes(input.context_limit)?
-            } else {
-                native_prefill_workspace_bytes_for_capacity(input.context_limit, prefill_capacity)?
-            },
+            self.prefill_layout
+                .requested_bytes(input.context_limit, prefill_capacity)?,
         )?;
         let mut estimate = OrdinaryPathEstimate {
             direct_wire_payload_bytes,
+            resident_parameter_extra_bytes: self.direct.resident_parameter_extra_bytes,
             expert_stream_payload_at_ceiling_bytes,
             expert_storage_metadata_reserve_bytes: self
                 .expert_storage_metadata_bytes(metadata_initial_capacity)?,
@@ -1720,6 +2044,7 @@ impl PackageFootprint {
 
 #[cfg(test)]
 mod tests {
+    mod gguf_tests;
     #[test]
     fn bounded_reader_stack_and_control_are_lifetime_charged() {
         let row = 1_900_000;
@@ -1739,8 +2064,8 @@ mod tests {
     fn persistent_expert_rows_overlap_every_runtime_stage() {
         for capacity in [10, 178, 512] {
             for rows in [1, 512, 2048, 4096] {
-                let without = super::runtime_workspaces(rows, capacity, 0).unwrap();
-                let with = super::runtime_workspaces(rows, capacity, 1_900_000).unwrap();
+                let without = super::runtime_workspaces(rows, capacity, 0, false).unwrap();
+                let with = super::runtime_workspaces(rows, capacity, 1_900_000, false).unwrap();
                 for (before, after) in without.into_iter().zip(with) {
                     assert_eq!(
                         after.host_logical_bytes - before.host_logical_bytes,
@@ -1759,6 +2084,113 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn explicit_8192_workspace_retains_exact_linear_inventory_and_admission_cost() {
+        for context in [1, 8192, 131072, 262144] {
+            let ordinary = native_prefill_workspace_bytes_for_capacity(context, 4096).unwrap();
+            let wider = native_prefill_workspace_bytes_for_capacity(context, 8192).unwrap();
+            assert_eq!(wider - ordinary, 2_004_561_920);
+        }
+        assert_eq!(
+            native_prefill_workspace_bytes_for_capacity(131072, 8192).unwrap(),
+            4_292_452_558
+        );
+        // The aggregate counts distinct buffers, while each binding and
+        // dispatch extent must fit shader uint indexing independently.
+        assert_eq!(
+            native_prefill_workspace_bytes_for_capacity(262144, 8192).unwrap(),
+            4_300_841_166
+        );
+        for (name, extent) in [
+            ("effective-valid bytes", 8192usize * 2051),
+            ("safe-count bytes", 8192 * 4),
+            ("guard grid threads", 8192 * 2051),
+            ("indexed grid threads", 8192 * 2 * 128),
+        ] {
+            assert!(u32::try_from(extent).is_ok(), "{name} exceeds shader uint");
+        }
+        let report = ordinary_report();
+        let estimate = |rows| {
+            report
+                .estimate_ordinary_path_with_prefill_capacity(
+                    OrdinaryPathInputs {
+                        prefix_retained_budget_bytes: 0,
+                        snapshot_capture_restore_overlap_reserve_bytes: Some(0),
+                        ..ordinary_input(131072, rows, 512)
+                    },
+                    rows,
+                )
+                .unwrap()
+        };
+        let base = estimate(4096);
+        let wider = estimate(8192);
+        assert_eq!(
+            wider.prefill_workspace_requested_bytes - base.prefill_workspace_requested_bytes,
+            2_004_561_920
+        );
+        assert_eq!(
+            wider.engine_construction_phase_peak_bytes - base.engine_construction_phase_peak_bytes,
+            2_004_561_920
+        );
+        assert_eq!(
+            wider
+                .runtime_workspace_across_candidates
+                .combined_component_bytes
+                - base
+                    .runtime_workspace_across_candidates
+                    .combined_component_bytes,
+            80_842_752
+        );
+        assert_eq!(
+            wider.serving_phase_peak_bytes - base.serving_phase_peak_bytes,
+            2_085_404_672
+        );
+        let full_stage = |rows| {
+            runtime_workspaces(rows, 512, 0, false)
+                .unwrap()
+                .into_iter()
+                .find(|stage| stage.stage == OrdinaryWorkspaceStage::PrefillQueuedGraph)
+                .unwrap()
+        };
+        assert_eq!(
+            full_stage(8192).combined_component_bytes - full_stage(4096).combined_component_bytes,
+            65_114_112
+        );
+        assert_eq!(
+            wider.startup_phase_peak_bytes,
+            base.startup_phase_peak_bytes
+        );
+    }
+
+    #[test]
+    fn seal_workspace_is_shared_once_in_native_and_gguf_admission() -> Result<()> {
+        // Each record has two independent heads, and each physical head holds
+        // four FP32 tile matrices, six 256-wide statistic arrays and one score.
+        let per_record = 2 * (4 * 128 * 256 * 4 + 6 * 256 * 4 + 4);
+        assert_eq!(per_record, 1_060_872);
+        assert_eq!(DEVICE_SEAL_WORKSPACE_BYTES, 16 * per_record);
+        let other_core = 121_748_806u64;
+        assert_eq!(
+            ORDINARY_CORE_BUFFER_BYTES,
+            other_core + DEVICE_SEAL_WORKSPACE_BYTES as u64
+        );
+        let mut report = ordinary_report();
+        for gguf in [false, true] {
+            report.prefill_layout.gguf = gguf;
+            let replacement = if gguf {
+                report.expert_layers.len() as u64
+                    * (NATIVE_EXPERT_CORE_BYTES - GGUF_EXPERT_CORE_BYTES)
+            } else {
+                0
+            };
+            assert_eq!(
+                report.core_reserve_bytes()?,
+                other_core - replacement + DEVICE_SEAL_WORKSPACE_BYTES as u64
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn generation_sampling_inventory_matches_sampler_workspace() {
         assert_eq!(
             crate::sampling::sampling_host_workspace_bytes(GENERATION_VOCABULARY as usize).unwrap(),
@@ -1772,17 +2204,53 @@ mod tests {
     fn admitted_prefill_capacities_have_distinct_workspace_bounds() {
         assert_eq!(
             native_prefill_workspace_bytes_for_capacity(32768, 512).unwrap(),
-            524_587_662
+            525_510_350
         );
         assert_eq!(
             native_prefill_workspace_bytes_for_capacity(32768, 2048).unwrap(),
-            1_275_239_054
+            1_279_318_222
         );
         assert_eq!(
             native_prefill_workspace_bytes_for_capacity(32768, 4096).unwrap(),
-            2_273_311_374
+            2_281_599_182
         );
         assert!(native_prefill_workspace_bytes_for_capacity(32768, 513).is_err());
+    }
+
+    #[test]
+    fn reconstructed_guard_inventory_keeps_exact_wide_admission_boundary() {
+        let report = ordinary_report();
+        let plan_at = |budget| {
+            report
+                .plan_ordinary_capacity_with_cache_budgets(
+                    131072,
+                    budget,
+                    budget,
+                    2 << 30,
+                    1 << 30,
+                    512 << 20,
+                )
+                .unwrap()
+        };
+        let (base, plan) = plan_at(120 << 30);
+        let (wide, wide_plan, rows) = report.upgrade_prefill_capacity(131072, base, plan).unwrap();
+        assert_eq!((rows, wide_plan.slots), (2048, 512));
+        assert_eq!(
+            wide.prefill_workspace_requested_bytes - base.prefill_workspace_requested_bytes,
+            753_807_872
+        );
+        for (budget, expected_rows) in [
+            (wide_plan.accounted_peak_bytes, 2048),
+            (wide_plan.accounted_peak_bytes - 1, 512),
+        ] {
+            let (narrow, narrow_plan) = plan_at(budget);
+            assert_eq!(narrow_plan.slots, 512);
+            let (_, chosen, rows) = report
+                .upgrade_prefill_capacity(131072, narrow, narrow_plan)
+                .unwrap();
+            assert_eq!((rows, chosen.slots), (expected_rows, 512));
+            assert!(chosen.accounted_peak_bytes <= budget);
+        }
     }
 
     #[test]
@@ -1802,7 +2270,7 @@ mod tests {
         };
         let automatic = estimate(2048);
         let explicit = estimate(4096);
-        let persistent_delta = 998_072_320;
+        let persistent_delta = 1_002_280_960;
         let transient_delta = 40_421_376;
         assert_eq!(
             explicit.prefill_workspace_requested_bytes
@@ -1897,6 +2365,7 @@ mod tests {
                 matrix_packed_bytes: 0,
                 auxiliary_count: 0,
                 auxiliary_bytes: 0,
+                resident_parameter_extra_bytes: 0,
                 largest_direct_payload_bytes: 0,
             },
             expert_layers: Vec::new(),
@@ -1912,6 +2381,8 @@ mod tests {
             max_expert_slots: 512,
             max_context_tokens: 262_144,
             qsa_layers: 12,
+            prefill_layout: PrefillWorkspaceLayout::NATIVE,
+            prediction_payload_bytes: 0,
         };
         assert_eq!(
             report.packed_expert_bytes_at_capacity(12).unwrap(),
@@ -2075,6 +2546,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn speculation_reserve_grows_with_context_and_needs_a_prediction_block() -> Result<()> {
+        let mut report = ordinary_report();
+        assert!(report.speculation_reserve_bytes(4096).is_err());
+        report.prediction_payload_bytes = 1 << 30;
+        let short = report.speculation_reserve_bytes(4096)?;
+        let long = report.speculation_reserve_bytes(65_536)?;
+        let rollback = 36 * (2 * crate::gdn_batch::RECURRENT_BYTES + crate::gdn_batch::CONV_BYTES);
+        assert!(short > (1 << 30) + rollback as u64);
+        assert!(long > short);
+        Ok(())
+    }
+
     fn ordinary_report() -> PackageFootprint {
         let projection = [600_000, 600_000, 356_480];
         PackageFootprint {
@@ -2085,6 +2569,7 @@ mod tests {
                 matrix_packed_bytes: 3_705_334_720,
                 auxiliary_count: 1,
                 auxiliary_bytes: 100,
+                resident_parameter_extra_bytes: 0,
                 largest_direct_payload_bytes: 520_000_000,
             },
             expert_layers: (0..48)
@@ -2108,6 +2593,8 @@ mod tests {
             max_expert_slots: 512,
             max_context_tokens: 262_144,
             qsa_layers: 12,
+            prefill_layout: PrefillWorkspaceLayout::NATIVE,
+            prediction_payload_bytes: 0,
         }
     }
 
@@ -2131,6 +2618,7 @@ mod tests {
     fn legacy_component_sum(estimate: OrdinaryPathEstimate) -> u64 {
         sum(&[
             estimate.direct_wire_payload_bytes,
+            estimate.resident_parameter_extra_bytes,
             estimate.expert_stream_payload_at_ceiling_bytes,
             estimate.fixed_session_logical_bytes,
             estimate.growing_session_logical_bytes,
@@ -2299,6 +2787,7 @@ mod tests {
             replacement_address_table_overlap_bytes: overlap,
             process_overhead_allowance_bytes: 2 << 30,
             operating_growth: true,
+            prefill_layout: PrefillWorkspaceLayout::NATIVE,
         };
         let wide = root
             .test_with_prefill_width(&footprint, 131072, 2048, 4096)
@@ -2349,6 +2838,7 @@ mod tests {
             replacement_address_table_overlap_bytes: 50,
             process_overhead_allowance_bytes: 0,
             operating_growth: false,
+            prefill_layout: PrefillWorkspaceLayout::NATIVE,
         }
     }
 
@@ -2423,6 +2913,7 @@ mod tests {
             replacement_address_table_overlap_bytes: 3_532_032,
             process_overhead_allowance_bytes: 2 << 30,
             operating_growth: true,
+            prefill_layout: PrefillWorkspaceLayout::NATIVE,
         };
         assert_eq!(
             budget.preparation_budget_bytes(145, 192).unwrap(),
@@ -3396,7 +3887,7 @@ mod tests {
     #[test]
     fn reconstructed_qsa_arguments_have_an_explicit_queued_reserve() {
         for (rows, increment) in [(512usize, 1296u64), (2048, 4752)] {
-            let prefill = runtime_workspaces(rows, 512, 0)
+            let prefill = runtime_workspaces(rows, 512, 0, false)
                 .unwrap()
                 .into_iter()
                 .find(|stage| stage.stage == OrdinaryWorkspaceStage::PrefillQueuedGraph)

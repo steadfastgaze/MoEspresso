@@ -1,11 +1,12 @@
 // Generic Qwen GDN preparation and the time-loop recurrence follow MLX and
 // mlx-lm (MIT), conv.metal, reduction/reduce_row.h and models/gated_delta.py.
 // Copyright (c) 2023-2024 Apple Inc. See THIRD-PARTY-NOTICES.
-// Scalar BF16 and decay helpers are shared with gdn.metal.
+// Scalar BF16 helpers and the format conventions are shared with gdn.metal.
 
+template<typename C>
 kernel void gdn_batch_conv(
     device const ushort* qkv [[buffer(0)]], device const ushort* previous [[buffer(1)]],
-    device const ushort* weight [[buffer(2)]], device ushort* convolved [[buffer(3)]],
+    device const typename C::parameter* weight [[buffer(2)]], device ushort* convolved [[buffer(3)]],
     device ushort* activated [[buffer(4)]], device ushort* next [[buffer(5)]],
     constant uint& rows [[buffer(6)]], uint index [[thread_position_in_grid]]) {
     uint token = index / 10240, channel = index % 10240;
@@ -20,17 +21,19 @@ kernel void gdn_batch_conv(
         uint position = token + tap;
         ushort source = position < 3 ? previous[position * 10240 + channel]
             : qkv[(position - 3) * 10240 + channel];
-        acc += gdn_f(source) * gdn_f(weight[channel * 4 + tap]);
+        acc += gdn_f(source) * C::value(weight[channel * 4 + tap]);
     }
     ushort value = gdn_bf(acc);
     convolved[index] = value;
     activated[index] = gdn_bf(gdn_f(value) * gdn_f(gdn_sigmoid_bf(value)));
 }
 
+template<typename C>
 kernel void gdn_batch_prepare(
     device const ushort* activated [[buffer(0)]], device const ushort* beta_logits [[buffer(1)]],
-    device const ushort* decay_logits [[buffer(2)]], device const ushort* a_log [[buffer(3)]],
-    device const ushort* dt_bias [[buffer(4)]], device ushort* query [[buffer(5)]],
+    device const ushort* decay_logits [[buffer(2)]],
+    device const typename C::parameter* a_log [[buffer(3)]],
+    device const typename C::parameter* dt_bias [[buffer(4)]], device ushort* query [[buffer(5)]],
     device ushort* key [[buffer(6)]], device ushort* value [[buffer(7)]],
     device ushort* beta [[buffer(8)]], device float* decay [[buffer(9)]],
     uint group [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {
@@ -59,14 +62,14 @@ kernel void gdn_batch_prepare(
     if (head < 48 && tid == 0) {
         uint at = token * 48 + head;
         beta[at] = gdn_sigmoid_bf(beta_logits[at]);
-        float xg = gdn_f(decay_logits[at]) + gdn_f(dt_bias[head]);
+        float xg = gdn_f(decay_logits[at]) + C::value(dt_bias[head]);
         float upper = metal::max(xg, 0.0f), lower = metal::min(xg, 0.0f);
         float softplus = upper + gdn_log1p(metal::exp(lower - upper));
-        float rate = precise::exp(gdn_f(a_log[head])) * softplus;
-        decay[at] = precise::exp(-rate);
+        decay[at] = C::decay(a_log[head], softplus);
     }
 }
 
+template<typename C>
 kernel void gdn_batch_recurrence(
     device const ushort* query [[buffer(0)]], device const ushort* key [[buffer(1)]],
     device const ushort* value [[buffer(2)]], device const float* decay [[buffer(3)]],
@@ -75,7 +78,7 @@ kernel void gdn_batch_recurrence(
     constant uint& rows [[buffer(8)]], uint group [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     uint head = group / 32, dimension = (group % 32) * 4 + (tid >> 5);
-    uint key_head = head / 3, state_base = (head * 128 + dimension) * 128;
+    uint key_head = C::key_head(head), state_base = (head * 128 + dimension) * 128;
     float state[4];
     for (uint i = 0; i < 4; ++i) state[i] = previous[state_base + lane * 4 + i];
     for (uint token = 0; token < rows; ++token) {
@@ -100,7 +103,8 @@ kernel void gdn_batch_recurrence(
 }
 
 // Four value rows per SIMD group reuse query/key loads, following the
-// MIT antirez/ds4 Qwen GDN scan. Native grouped-query heads are contiguous.
+// MIT antirez/ds4 Qwen GDN scan.
+template<typename C>
 kernel void gdn_batch_recurrence_r4(
     device const ushort* query [[buffer(0)]], device const ushort* key [[buffer(1)]],
     device const ushort* value [[buffer(2)]], device const float* decay [[buffer(3)]],
@@ -109,7 +113,7 @@ kernel void gdn_batch_recurrence_r4(
     constant uint& rows [[buffer(8)]], uint group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
     uint head = group / 32, dimension = (group % 32) * 4;
-    uint key_head = head / 3, state_base = (head * 128 + dimension) * 128;
+    uint key_head = C::key_head(head), state_base = (head * 128 + dimension) * 128;
     float4 state[4];
     for (uint r = 0; r < 4; ++r)
         state[r] = *((device const float4*)(previous + state_base + r * 128 + lane * 4));
@@ -132,3 +136,53 @@ kernel void gdn_batch_recurrence_r4(
     for (uint r = 0; r < 4; ++r)
         *((device float4*)(next + state_base + r * 128 + lane * 4)) = state[r];
 }
+
+// Verification also stores the state after each row but the last, so a
+// rejected row restores by exchanging buffers.
+template<typename C>
+kernel void gdn_verify_recurrence(
+    device const ushort* query [[buffer(0)]], device const ushort* key [[buffer(1)]],
+    device const ushort* value [[buffer(2)]], device const float* decay [[buffer(3)]],
+    device const ushort* beta [[buffer(4)]], device const float* previous [[buffer(5)]],
+    device float* next [[buffer(6)]], device ushort* output [[buffer(7)]],
+    device float* first_row [[buffer(8)]], device float* second_row [[buffer(9)]],
+    constant uint& rows [[buffer(10)]], uint group [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint head = group / 32, dimension = (group % 32) * 4 + (tid >> 5);
+    uint key_head = C::key_head(head), state_base = (head * 128 + dimension) * 128;
+    float state[4];
+    for (uint i = 0; i < 4; ++i) state[i] = previous[state_base + lane * 4 + i];
+    for (uint token = 0; token < rows; ++token) {
+        uint kb = token * 2048 + key_head * 128;
+        uint vb = token * 6144 + head * 128;
+        float memory = 0.0f;
+        for (uint i = 0; i < 4; ++i) {
+            state[i] = state[i] * decay[token * 48 + head];
+            memory += state[i] * gdn_f(key[kb + lane * 4 + i]);
+        }
+        memory = simd_sum(memory);
+        float delta = (gdn_f(value[vb + dimension]) - memory) * gdn_f(beta[token * 48 + head]);
+        float projection = 0.0f;
+        for (uint i = 0; i < 4; ++i) {
+            state[i] = state[i] + gdn_f(key[kb + lane * 4 + i]) * delta;
+            projection += state[i] * gdn_f(query[kb + lane * 4 + i]);
+        }
+        projection = simd_sum(projection);
+        if (lane == 0) output[vb + dimension] = gdn_bf(projection);
+        if (token + 1 < rows) {
+            device float* snapshot = token == 0 ? first_row : second_row;
+            for (uint i = 0; i < 4; ++i) snapshot[state_base + lane * 4 + i] = state[i];
+        }
+    }
+    for (uint i = 0; i < 4; ++i) next[state_base + lane * 4 + i] = state[i];
+}
+
+GDN_INSTANTIATE(gdn_batch_conv, "", gdn_native)
+GDN_INSTANTIATE(gdn_batch_conv, "_gguf", gdn_gguf)
+GDN_INSTANTIATE(gdn_batch_prepare, "", gdn_native)
+GDN_INSTANTIATE(gdn_batch_prepare, "_gguf", gdn_gguf)
+GDN_INSTANTIATE(gdn_batch_recurrence, "", gdn_native)
+GDN_INSTANTIATE(gdn_batch_recurrence, "_gguf", gdn_gguf)
+GDN_INSTANTIATE(gdn_batch_recurrence_r4, "", gdn_native)
+GDN_INSTANTIATE(gdn_batch_recurrence_r4, "_gguf", gdn_gguf)
+GDN_INSTANTIATE(gdn_verify_recurrence, "_gguf", gdn_gguf)

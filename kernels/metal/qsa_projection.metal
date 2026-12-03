@@ -26,6 +26,15 @@ inline void qsa_rope_factors_row(
     sine[index] = sine[index + 32] = s;
 }
 
+
+#ifdef QSA_GGUF_NORMS
+typedef float qsa_norm_t;
+inline float qsa_norm_scale(float weight) { return weight; }
+#else
+typedef ushort qsa_norm_t;
+inline float qsa_norm_scale(ushort weight) { return 1.0f + qsa_bf16(weight); }
+#endif
+
 kernel void qsa_rope_factors(
     device const long* positions [[buffer(0)]],
     device ushort* cosine [[buffer(1)]],
@@ -48,9 +57,9 @@ inline void qsa_project_rope_head(
     device const ushort* index_projection,
     device const ushort* query_projection,
     device const ushort* key_projection,
-    device const ushort* index_norm_weight,
-    device const ushort* query_norm_weight,
-    device const ushort* key_norm_weight,
+    device const qsa_norm_t* index_norm_weight,
+    device const qsa_norm_t* query_norm_weight,
+    device const qsa_norm_t* key_norm_weight,
     device const ushort* rope_cosine,
     device const ushort* rope_sine,
     device ushort* index_queries,
@@ -77,7 +86,7 @@ inline void qsa_project_rope_head(
         ? index_projection + local_head * index_width
         : (is_query ? query_projection + local_head * 2 * head_width
                     : key_projection + local_head * head_width);
-    device const ushort* weight = is_index ? index_norm_weight
+    device const qsa_norm_t* weight = is_index ? index_norm_weight
         : (is_query ? query_norm_weight : key_norm_weight);
     device ushort* destination = is_index
         ? index_queries + local_head * index_width
@@ -106,7 +115,7 @@ inline void qsa_project_rope_head(
         if (i < per_thread) {
             uint dimension = tid * per_thread + i;
             normalized[dimension] = qsa_round(
-                values[i] * inverse * (1.0f + qsa_bf16(weight[dimension])));
+                values[i] * inverse * qsa_norm_scale(weight[dimension]));
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -147,9 +156,9 @@ kernel void qsa_project_rope_one(
     device const ushort* index_projection [[buffer(0)]],
     device const ushort* query_projection [[buffer(1)]],
     device const ushort* key_projection [[buffer(2)]],
-    device const ushort* index_norm_weight [[buffer(3)]],
-    device const ushort* query_norm_weight [[buffer(4)]],
-    device const ushort* key_norm_weight [[buffer(5)]],
+    device const qsa_norm_t* index_norm_weight [[buffer(3)]],
+    device const qsa_norm_t* query_norm_weight [[buffer(4)]],
+    device const qsa_norm_t* key_norm_weight [[buffer(5)]],
     device const ushort* rope_cosine [[buffer(6)]],
     device const ushort* rope_sine [[buffer(7)]],
     device ushort* index_queries [[buffer(8)]],
@@ -173,9 +182,9 @@ kernel void qsa_project_rope_rows(
     device const ushort* index_projection [[buffer(0)]],
     device const ushort* query_projection [[buffer(1)]],
     device const ushort* key_projection [[buffer(2)]],
-    device const ushort* index_norm_weight [[buffer(3)]],
-    device const ushort* query_norm_weight [[buffer(4)]],
-    device const ushort* key_norm_weight [[buffer(5)]],
+    device const qsa_norm_t* index_norm_weight [[buffer(3)]],
+    device const qsa_norm_t* query_norm_weight [[buffer(4)]],
+    device const qsa_norm_t* key_norm_weight [[buffer(5)]],
     device const ushort* rope_cosine [[buffer(6)]],
     device const ushort* rope_sine [[buffer(7)]],
     device ushort* index_queries [[buffer(8)]],

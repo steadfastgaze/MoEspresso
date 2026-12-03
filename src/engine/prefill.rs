@@ -2,10 +2,10 @@
 
 use super::{Layer, LayerState, Residual, Session, device_greedy::DeviceGreedy};
 use crate::decoder::FinalProjection;
-use crate::dense_batch::DenseBatchScratch;
+use crate::dense_batch::{DenseBatch, DenseBatchScratch};
 use crate::device_status::DeviceStatus;
 use crate::embedding::Embedding;
-use crate::gdn_batch::{GdnBatch, GdnBatchScratch};
+use crate::gdn_batch::{GdnBatch, GdnBatchScratch, GdnRollback};
 use crate::hc_batch::{HcBatch, HcBatchRows, HcBatchScratch};
 use crate::kvarn::KvarnEncoder;
 use crate::kvarn_pending::PendingKvarnView;
@@ -16,6 +16,7 @@ use crate::package::Package;
 use crate::ple_batch::{PleBatch, PleBatchScratch};
 use crate::qsa_batch_attention::{QsaBatchAttention, QsaPrefillScratch};
 use crate::qsa_batch_projection::QsaBatchProjector;
+use crate::routing::RoutingMode;
 use crate::sampling::SamplingOptions;
 use anyhow::{Context, Result, ensure};
 
@@ -50,6 +51,7 @@ impl PrefillWorkspace {
         ple: &PleBatch,
         max_context: usize,
         capacity: usize,
+        layout: crate::memory::PrefillWorkspaceLayout,
     ) -> Result<Self> {
         let mut dense_bytes = 4;
         for layer in layers {
@@ -75,12 +77,15 @@ impl PrefillWorkspace {
             dense: DenseBatchScratch::new(metal, dense_bytes)?,
             gdn: GdnBatchScratch::new(metal, capacity)?,
             qsa: QsaPrefillScratch::new(metal, capacity, max_context)?,
-            mlp: MlpBatchScratch::new(metal, capacity)?,
+            mlp: if layout.is_gguf() {
+                MlpBatchScratch::new_gguf(metal, capacity)?
+            } else {
+                MlpBatchScratch::new(metal, capacity)?
+            },
             ple: PleBatchScratch::new(metal, capacity)?,
         };
         let requested = workspace.byte_len();
-        let accounted =
-            crate::memory::native_prefill_workspace_bytes_for_capacity(max_context, capacity)?;
+        let accounted = layout.requested_bytes(max_context, capacity)?;
         ensure!(
             requested == accounted,
             "{capacity}-row prefill workspace requested {requested} bytes but admission accounts for {accounted}"
@@ -108,6 +113,13 @@ pub(super) struct Prefill {
     write: Pipeline,
     ple_index: usize,
     workspace_lifetime: std::rc::Rc<()>,
+    workspace_layout: crate::memory::PrefillWorkspaceLayout,
+    pair_head: Option<(HcBatch, DenseBatch)>,
+    rollback: Vec<GdnRollback>,
+    rollback_active: bool,
+    pair_streams: Option<crate::metal::Buffer>,
+    pair_argmax: Option<Pipeline>,
+    pair_best: Option<crate::metal::Buffer>,
 }
 
 /// One in-progress chunk. Stream retirement precedes the residency guard's
@@ -152,8 +164,9 @@ impl Prefill {
             "prefill workspace is in progress"
         );
         let old = self.workspace_requested_bytes();
-        let new = crate::memory::native_prefill_workspace_bytes_for_capacity(max_context, capacity)?
-            as u64;
+        let new = self
+            .workspace_layout
+            .requested_bytes(max_context, capacity)? as u64;
         ensure!(
             new <= workspace_budget_bytes,
             "phase workspace exceeds its complete serving budget"
@@ -162,8 +175,14 @@ impl Prefill {
             return Ok((old, old));
         }
         self.workspace = None;
-        let workspace =
-            PrefillWorkspace::new(&self.metal, &self.layers, &self.ple, max_context, capacity)?;
+        let workspace = PrefillWorkspace::new(
+            &self.metal,
+            &self.layers,
+            &self.ple,
+            max_context,
+            capacity,
+            self.workspace_layout,
+        )?;
         self.workspace = Some(workspace);
         self.capacity = capacity;
         Ok((old, new))
@@ -171,6 +190,93 @@ impl Prefill {
 
     pub(super) fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Build verification state so a request does not pay for it mid-decode.
+    pub(super) fn prepare_verifier(&mut self, head: &FinalProjection) -> Result<()> {
+        if self.rollback.is_empty() {
+            for layer in &self.layers {
+                if matches!(layer.mixer, Mixer::Gdn(_)) {
+                    self.rollback.push(GdnRollback::new(&self.metal)?);
+                }
+            }
+        }
+        if self.pair_head.is_none() {
+            let (mixer, projection) = head.shared_parts();
+            self.pair_head = Some((
+                HcBatch::from_decode(&self.metal, mixer)?,
+                DenseBatch::from_matvec(projection)?,
+            ));
+        }
+        if self.pair_argmax.is_none() {
+            self.pair_argmax = Some(
+                self.metal
+                    .compile_msl_strict(crate::engine::MTP_SOURCE, "mtp_argmax_blocks")?,
+            );
+        }
+        if self.pair_best.is_none() {
+            let blocks = crate::engine::VOCABULARY.div_ceil(4096);
+            self.pair_best = Some(self.metal.shared_buffer(3 * blocks * 8)?);
+        }
+        Ok(())
+    }
+
+    /// Route later chunk projections through the narrow verifier plans and
+    /// capture rollback state for each GDN layer. `None` restores prefill.
+    pub(super) fn set_verifier(&mut self, verifier: Option<RoutingMode>) -> Result<()> {
+        let workspace = self
+            .workspace
+            .as_ref()
+            .context("prefill workspace is absent")?;
+        workspace.dense.set_verifier(verifier.is_some());
+        workspace
+            .mlp
+            .set_verifier_routing(verifier.unwrap_or(RoutingMode::Unbiased));
+        self.rollback_active = verifier.is_some();
+        Ok(())
+    }
+
+    /// Top token of each row of the latest verification.
+    pub(super) fn verified_tokens(&self, rows: usize) -> Result<[u32; 3]> {
+        let best = self
+            .pair_best
+            .as_ref()
+            .context("verified maxima are absent")?;
+        let mut blocks = vec![0u8; best.byte_len()];
+        best.read_bytes(0, &mut blocks)?;
+        let width = blocks.len() / 3;
+        let mut tokens = [u32::MAX; 3];
+        for (row, token) in tokens.iter_mut().enumerate().take(rows) {
+            *token = super::drafter::best_token(&blocks[row * width..(row + 1) * width])?;
+        }
+        Ok(tokens)
+    }
+
+    /// Residual streams of the latest verified pair, one row per target row.
+    pub(super) fn pair_streams(&self) -> Option<&crate::metal::Buffer> {
+        self.pair_streams.as_ref()
+    }
+
+    /// Restore every GDN layer to `kept` of the last `rows` verified rows.
+    pub(super) fn rewind_gdn(
+        &mut self,
+        session: &mut Session,
+        rows: usize,
+        kept: usize,
+    ) -> Result<()> {
+        let mut rollback = self.rollback.iter_mut();
+        for state in &mut session.layers {
+            if let LayerState::Gdn(state) = state {
+                let saved = rollback.next().context("GDN rollback is absent")?;
+                state.rewind_verified_rows(
+                    rows,
+                    kept,
+                    &mut saved.recurrent[kept - 1],
+                    &saved.conv,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn new(
@@ -219,7 +325,15 @@ impl Prefill {
             layers.push(layer);
         }
         let ple = PleBatch::from_decode(metal, package, ple)?;
-        let workspace = PrefillWorkspace::new(metal, &layers, &ple, max_context, capacity)?;
+        let workspace_layout = crate::memory::PrefillWorkspaceLayout::from_package(package)?;
+        let workspace = PrefillWorkspace::new(
+            metal,
+            &layers,
+            &ple,
+            max_context,
+            capacity,
+            workspace_layout,
+        )?;
         Ok(Self {
             capacity,
             metal: metal.clone(),
@@ -232,6 +346,13 @@ impl Prefill {
             )?,
             ple_index: config.ple_layer_index,
             workspace_lifetime: std::rc::Rc::new(()),
+            workspace_layout,
+            pair_head: None,
+            rollback: Vec::new(),
+            rollback_active: false,
+            pair_streams: None,
+            pair_argmax: None,
+            pair_best: None,
         })
     }
 
@@ -270,7 +391,12 @@ impl Prefill {
         };
         // Keep the prefill residency request outside the stream lifetime so
         // outstanding commands retire before the request ends, including errors.
-        let residency = self.metal.prefill_residency_guard()?;
+        // A verified round skips the request, which it is too short to repay.
+        let residency = if self.rollback_active {
+            None
+        } else {
+            self.metal.prefill_residency_guard()?
+        };
         let stream = self.metal.stream()?;
         Ok(PrefillProgress {
             stream,
@@ -304,6 +430,10 @@ impl Prefill {
         let frontier = progress.frontier;
         let stream = &mut progress.stream;
         let residual = &mut progress.residual;
+        let full_resident = match &mut *decode {
+            Layer::Gdn(block) => block.experts_mut().capacity() == 512,
+            Layer::Qsa(block) => block.mlp.experts_mut().capacity() == 512,
+        };
         if index == self.ple_index {
             if let Some((output, injection)) = residual.pending.take() {
                 let target = &workspace.rows[0].updated;
@@ -349,6 +479,15 @@ impl Prefill {
             .injection
             .as_ref()
             .context("attention injection missing")?;
+        let gdn_index = self.layers[..index]
+            .iter()
+            .filter(|layer| matches!(layer.mixer, Mixer::Gdn(_)))
+            .count();
+        let layer = &mut self.layers[index];
+        let rollback = self
+            .rollback_active
+            .then(|| self.rollback.get_mut(gdn_index))
+            .flatten();
         let mixed = match (&layer.mixer, &mut *state, &mut *decode) {
             (Mixer::Gdn(mixer), LayerState::Gdn(state), Layer::Gdn(_)) => mixer.encode_chunk(
                 stream.batch()?,
@@ -358,6 +497,7 @@ impl Prefill {
                 &mut workspace.gdn,
                 &workspace.dense,
                 status,
+                rollback,
             )?,
             (Mixer::Qsa(mixer), LayerState::Qsa(state), Layer::Qsa(decode)) => {
                 let scratch = &mut workspace.qsa;
@@ -403,71 +543,69 @@ impl Prefill {
                         rows,
                     )?
                 };
-                let mut reconstructed = pending.encode_reconstruct(batch, &scratch.selected)?;
-                for offset in (0..rows).step_by(64) {
-                    let tile_rows = (rows - offset).min(64);
-                    if tile_rows <= 8 && reconstructed.is_some() {
-                        ensure!(offset + tile_rows == rows, "short QSA tile is not last");
-                        // Ending the Rust view is not GPU retirement. The
-                        // old gather may overwrite this scratch only after
-                        // the final indexed reader on this ordered stream.
-                        reconstructed = None;
+                let reconstructed = pending.encode_reconstruct(batch, &scratch.selected)?;
+                let prefix = if reconstructed.is_some() {
+                    crate::kvarn_pending::reconstructed_prefix_rows(rows)
+                } else {
+                    0
+                };
+                if let Some(raw) = reconstructed {
+                    pending.encode_reconstructed_selection_guard(
+                        batch,
+                        &selection,
+                        0,
+                        prefix,
+                        &scratch.effective_valid,
+                        &scratch.safe_counts,
+                    )?;
+                    // SAFETY: Reconstruction and guard precede the complete
+                    // indexed prefix; query groups write disjoint output rows.
+                    unsafe {
+                        mixer.1.encode_tile_reconstructed(
+                            batch,
+                            &scratch.projected.queries,
+                            &scratch.projected.query_gate,
+                            &raw,
+                            &scratch.effective_valid,
+                            &scratch.safe_counts,
+                            &selection.ids,
+                            0,
+                            prefix,
+                            &scratch.output,
+                            &selection.status,
+                        )?;
                     }
-                    if let Some(raw) = &reconstructed {
-                        pending.encode_selection_guard(
+                }
+                // Ending the reconstructed borrow does not retire its GPU
+                // readers, but per-tile gathers overwrite the shared K/V
+                // scratch only after all prefix readers on this ordered stream.
+                for offset in (prefix..rows).step_by(64) {
+                    let tile_rows = (rows - offset).min(64);
+                    pending.encode_tile_device_into(
+                        batch,
+                        &selection,
+                        offset,
+                        tile_rows,
+                        &scratch.selected,
+                        &scratch.effective_valid,
+                        &scratch.safe_counts,
+                    )?;
+                    // SAFETY: Gather and pending overlay precede the matching
+                    // tile consumer on this ordered stream.
+                    unsafe {
+                        mixer.1.encode_tile_online(
                             batch,
-                            &selection,
-                            offset,
-                            tile_rows,
+                            &scratch.projected.queries,
+                            &scratch.projected.query_gate,
                             &scratch.selected,
                             &scratch.effective_valid,
                             &scratch.safe_counts,
-                        )?;
-                        // SAFETY: Reconstruction and selector guard precede
-                        // every indexed read; no scratch overwrite occurs
-                        // until all indexed tiles have been encoded.
-                        unsafe {
-                            mixer.1.encode_tile_reconstructed(
-                                batch,
-                                &scratch.projected.queries,
-                                &scratch.projected.query_gate,
-                                raw,
-                                &scratch.effective_valid,
-                                &scratch.safe_counts,
-                                &selection.ids,
-                                offset,
-                                tile_rows,
-                                &scratch.output,
-                                &selection.status,
-                            )?;
-                        }
-                    } else {
-                        pending.encode_tile_device_into(
-                            batch,
-                            &selection,
                             offset,
                             tile_rows,
-                            &scratch.selected,
-                            &scratch.effective_valid,
-                            &scratch.safe_counts,
+                            &scratch.output,
+                            &selection.status,
+                            &scratch.online_partials,
                         )?;
-                        // SAFETY: The existing gather precedes its consumer;
-                        // earlier indexed readers precede this scratch reuse.
-                        unsafe {
-                            mixer.1.encode_tile_online(
-                                batch,
-                                &scratch.projected.queries,
-                                &scratch.projected.query_gate,
-                                &scratch.selected,
-                                &scratch.effective_valid,
-                                &scratch.safe_counts,
-                                offset,
-                                tile_rows,
-                                &scratch.output,
-                                &selection.status,
-                                &scratch.online_partials,
-                            )?;
-                        }
                     }
                 }
                 unsafe {
@@ -504,11 +642,11 @@ impl Prefill {
                 &workspace.dense,
             )?
         };
-        let experts = match &mut *decode {
-            Layer::Gdn(block) => block.experts_mut(),
-            Layer::Qsa(block) => block.mlp.experts_mut(),
-        };
-        let full_resident = experts.capacity() == 512;
+        let (experts, handoff) = match &mut *decode {
+            Layer::Gdn(block) => block.mlp_mut(),
+            Layer::Qsa(block) => &mut block.mlp,
+        }
+        .verify_parts();
         let output = layer.mlp.run_device(
             stream,
             &mlp_read.mixed,
@@ -516,6 +654,7 @@ impl Prefill {
             &workspace.mlp,
             &workspace.dense,
             experts,
+            handoff,
             status,
         )?;
         *residual = Residual {
@@ -534,6 +673,7 @@ impl Prefill {
         head: &FinalProjection,
         status: &DeviceStatus,
         greedy: Option<(&mut DeviceGreedy, &[u32], SamplingOptions)>,
+        pair_logits: Option<&crate::metal::Buffer>,
         progress: &mut PrefillProgress,
     ) -> Result<()> {
         let rows = progress.rows;
@@ -543,14 +683,67 @@ impl Prefill {
             progress.ple_executed,
             "model did not execute declared PLE layer"
         );
-        head.encode_last_row(
-            stream.batch()?,
-            &residual.value,
-            residual.pending(),
-            rows,
-            status,
-            &session.logits_device,
-        )?;
+        if let Some(logits) = pair_logits {
+            ensure!((2..=3).contains(&rows), "verified head row count differs");
+            let (mixer, projection) = self.pair_head.as_ref().context("pair head is absent")?;
+            let workspace = self
+                .workspace
+                .as_ref()
+                .context("prefill workspace is absent")?;
+            let batch = stream.batch()?;
+            // SAFETY: Residual rows retire on this ordered stream before A is
+            // overwritten, and HC and dense extents cover every row.
+            unsafe {
+                let mixed = mixer.encode_into(
+                    batch,
+                    &residual.value,
+                    residual.pending(),
+                    rows,
+                    &workspace.hc,
+                    &workspace.rows[0],
+                    &workspace.dense,
+                )?;
+                status.encode_bf16_count(batch, &mixed.mixed, rows * 2560)?;
+                projection.encode_rows_into(batch, &mixed.mixed, logits, rows, &workspace.dense)?;
+                self.pair_streams = Some(mixed.updated);
+            }
+            status.set_verifier(false);
+            status.encode_bf16(batch, logits)?;
+            let argmax = self.pair_argmax.as_ref().context("pair argmax is absent")?;
+            let blocks = crate::engine::VOCABULARY.div_ceil(4096);
+            let best = self.pair_best.as_ref().context("pair maxima are absent")?;
+            for row in 0..rows {
+                // SAFETY: Each block reduction writes one element of this row's
+                // maxima after the head on the ordered stream.
+                unsafe {
+                    batch.dispatch_1d_with_inline(
+                        argmax,
+                        &[
+                            Binding {
+                                buffer: logits,
+                                offset: row * crate::engine::VOCABULARY * 2,
+                            },
+                            Binding {
+                                buffer: best,
+                                offset: row * blocks * 8,
+                            },
+                        ],
+                        &[&(crate::engine::VOCABULARY as u32).to_le_bytes()],
+                        blocks * 32,
+                        32,
+                    )?;
+                }
+            }
+        } else {
+            head.encode_last_row(
+                stream.batch()?,
+                &residual.value,
+                residual.pending(),
+                rows,
+                status,
+                &session.logits_device,
+            )?;
+        }
         if let Some((greedy, history, options)) = greedy {
             greedy.encode(
                 stream.batch()?,
@@ -560,7 +753,12 @@ impl Prefill {
                 status,
             )?;
         }
-        stream.wait().context("prefill graph completion")?;
+        if self.rollback_active {
+            stream.spin()
+        } else {
+            stream.wait()
+        }
+        .context("prefill graph completion")?;
         status.check()?;
         for state in &mut session.layers {
             match state {

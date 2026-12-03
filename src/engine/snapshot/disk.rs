@@ -19,7 +19,9 @@ use std::rc::Rc;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
-use super::{PRODUCER_VERSION, VOCAB};
+#[cfg(test)]
+use super::PRODUCER_VERSION;
+use super::VOCAB;
 #[cfg(test)]
 use super::{SavedLayer, SessionSnapshot};
 use crate::engine::{Engine, ProducerSpan, Session};
@@ -127,19 +129,33 @@ fn scope(engine: &Engine, tokenizer: &TextTokenizer) -> Result<[u8; 32]> {
         manifest == engine.package_manifest_digest,
         "tokenizer belongs to another package"
     );
+    scope_digest(
+        manifest,
+        assets,
+        engine.cache_producer_version,
+        &engine.config,
+    )
+}
+
+fn scope_digest(
+    manifest: [u8; 32],
+    assets: [u8; 32],
+    producer_version: u32,
+    config: &QwenConfig,
+) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
     hash_part(&mut hash, b"moespresso-native-qwen4-checkpoint-scope-v4")?;
     hash_part(&mut hash, &manifest)?;
     hash_part(&mut hash, &assets)?;
     hash_part(&mut hash, &WIRE_VERSION.to_le_bytes())?;
-    hash_part(&mut hash, &PRODUCER_VERSION.to_le_bytes())?;
-    hash_part(&mut hash, &engine.config.eos_token_id.to_le_bytes())?;
-    hash_part(&mut hash, &engine.config.eps.to_bits().to_le_bytes())?;
+    hash_part(&mut hash, &producer_version.to_le_bytes())?;
+    hash_part(&mut hash, &config.eos_token_id.to_le_bytes())?;
+    hash_part(&mut hash, &config.eps.to_bits().to_le_bytes())?;
     hash_part(
         &mut hash,
-        &u64::try_from(engine.config.max_positions)?.to_le_bytes(),
+        &u64::try_from(config.max_positions)?.to_le_bytes(),
     )?;
-    for kind in &engine.config.layers {
+    for kind in &config.layers {
         hash_part(
             &mut hash,
             &[match kind {
@@ -407,7 +423,7 @@ fn header(
     result[92..100].copy_from_slice(&file_bytes.to_le_bytes());
     result[100..104].copy_from_slice(&sections.to_le_bytes());
     result[108..112].copy_from_slice(&u32::try_from(engine.max_context)?.to_le_bytes());
-    result[112..116].copy_from_slice(&PRODUCER_VERSION.to_le_bytes());
+    result[112..116].copy_from_slice(&engine.cache_producer_version.to_le_bytes());
     result[116..120].copy_from_slice(&engine.config.eos_token_id.to_le_bytes());
     Ok(result)
 }
@@ -425,6 +441,7 @@ fn validate_header_geometry(
     file_bytes: u64,
     expected: u64,
     sections: u32,
+    producer_version: u32,
     eos: u32,
 ) -> Result<()> {
     ensure!(
@@ -433,7 +450,7 @@ fn validate_header_geometry(
             && field_u32(head, 100) == sections
             && field_u32(head, 104) == 0
             && u64::from(field_u32(head, 108)) >= field_u64(head, 84)
-            && field_u32(head, 112) == PRODUCER_VERSION
+            && field_u32(head, 112) == producer_version
             && field_u32(head, 116) == eos,
         "checkpoint header geometry or length differs"
     );
@@ -658,6 +675,61 @@ mod tests {
     }
 
     #[test]
+    fn native4_and_gguf8_scopes_remain_exact() -> Result<()> {
+        let config = QwenConfig {
+            layers: (0..48)
+                .map(|index| {
+                    if index % 4 == 3 {
+                        MixerKind::Qsa
+                    } else {
+                        MixerKind::Gdn
+                    }
+                })
+                .collect(),
+            ple_layer_index: 1,
+            eps: 1e-6,
+            eos_token_id: 248_044,
+            max_positions: 262_144,
+        };
+        // Independent SHA-256 over the length-prefixed native v4 scope fields,
+        // with fixed manifest and tokenizer asset digests.
+        let native = scope_digest(
+            [7; 32],
+            [9; 32],
+            super::super::producer_version(false),
+            &config,
+        )?;
+        assert_eq!(
+            native,
+            [
+                0xdc, 0xc8, 0xef, 0xb2, 0xb1, 0x85, 0xd3, 0x46, 0xf7, 0x08, 0xb5, 0xad, 0x0c, 0xd7,
+                0x0e, 0xc4, 0x41, 0x0e, 0xeb, 0x1f, 0xcf, 0x46, 0x5b, 0xca, 0x9f, 0xc0, 0xbc, 0xb0,
+                0x3f, 0x5d, 0x3b, 0x01
+            ]
+        );
+        let gguf = scope_digest(
+            [7; 32],
+            [9; 32],
+            super::super::producer_version(true),
+            &config,
+        )?;
+        assert_eq!(
+            gguf,
+            [
+                0xf1, 0xb1, 0x8b, 0x1f, 0x85, 0x9b, 0x67, 0x2a, 0x4e, 0x1c, 0x91, 0x8a, 0x06, 0x3e,
+                0x3f, 0x54, 0x11, 0xb0, 0xb2, 0x5c, 0xc1, 0xe7, 0x86, 0xf7, 0xd5, 0xbc, 0x2d, 0xce,
+                0xc9, 0xca, 0x5b, 0x33
+            ]
+        );
+        assert_ne!(native, gguf);
+        assert_ne!(gguf, scope_digest([7; 32], [9; 32], 0x5246_4c31, &config)?);
+        for previous in [5, 6, 7] {
+            assert_ne!(gguf, scope_digest([7; 32], [9; 32], previous, &config)?);
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires MOESPRESSO_TEST_PACKAGE and exclusive GPU ownership"]
     fn wide_prefill_memory_disk_roundtrip_and_cross_width_reuse() -> Result<()> {
         wide_prefill_roundtrip(2048, 2048)
@@ -849,7 +921,22 @@ mod tests {
         head[108..112].copy_from_slice(&1024u32.to_le_bytes());
         head[112..116].copy_from_slice(&PRODUCER_VERSION.to_le_bytes());
         head[116..120].copy_from_slice(&248_044u32.to_le_bytes());
-        validate_header_geometry(&head, 1000, 1000, 159, 248_044)?;
+        validate_header_geometry(&head, 1000, 1000, 159, PRODUCER_VERSION, 248_044)?;
+        for producer in [
+            PRODUCER_VERSION,
+            0x5246_4c31,
+            super::super::GGUF_PRODUCER_VERSION,
+        ] {
+            let mut versioned = head;
+            versioned[112..116].copy_from_slice(&producer.to_le_bytes());
+            for expected in [PRODUCER_VERSION, super::super::GGUF_PRODUCER_VERSION] {
+                assert_eq!(
+                    validate_header_geometry(&versioned, 1000, 1000, 159, expected, 248_044)
+                        .is_ok(),
+                    producer == expected
+                );
+            }
+        }
         for (start, replacement) in [
             (92, 1001u64.to_le_bytes().to_vec()),
             (100, 158u32.to_le_bytes().to_vec()),
@@ -862,9 +949,14 @@ mod tests {
         ] {
             let mut corrupt = head;
             corrupt[start..start + replacement.len()].copy_from_slice(&replacement);
-            assert!(validate_header_geometry(&corrupt, 1000, 1000, 159, 248_044).is_err());
+            assert!(
+                validate_header_geometry(&corrupt, 1000, 1000, 159, PRODUCER_VERSION, 248_044)
+                    .is_err()
+            );
         }
-        assert!(validate_header_geometry(&head, 999, 1000, 159, 248_044).is_err());
+        assert!(
+            validate_header_geometry(&head, 999, 1000, 159, PRODUCER_VERSION, 248_044).is_err()
+        );
         Ok(())
     }
 

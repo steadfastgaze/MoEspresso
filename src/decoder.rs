@@ -100,6 +100,17 @@ mod gpu {
             Ok(next)
         }
 
+        pub(crate) fn rewind_verified_rows(
+            &mut self,
+            rows: usize,
+            kept: usize,
+            recurrent: &mut Buffer,
+            previous: &Buffer,
+        ) -> Result<()> {
+            self.recurrent
+                .rewind_verified_rows(rows, kept, recurrent, previous)
+        }
+
         pub(crate) fn publish_device_after_wait(&mut self) -> Result<u64> {
             ensure!(!self.valid, "decoder device update was not pending");
             let next = self.recurrent.publish_after_wait()?;
@@ -156,20 +167,16 @@ mod gpu {
         pub fn new(metal: &Metal, package: &Package, eps: f32) -> Result<Self> {
             let weight = |name: &str| package.direct_weight(&format!("final_residual.{name}"));
             let norm = weight("hc_norm")?;
-            ensure!(
-                norm.format == WeightFormat::Bf16 && norm.shape == [10240],
-                "final residual norm has an incompatible format or shape"
-            );
             let head = package.direct_weight("lm_head")?;
             ensure!(
-                head.format == WeightFormat::Q6K && head.shape == [248320, 2560],
+                head.format.is_dense_storage(WeightFormat::Q6K) && head.shape == [248320, 2560],
                 "vocabulary head has an incompatible packed format or shape"
             );
             Ok(Self {
                 metal: metal.clone(),
-                residual: HcBlock::new(
+                residual: HcBlock::from_weights(
                     metal,
-                    &norm.bytes,
+                    &norm,
                     &weight("input_mix_weight_down")?,
                     &weight("input_mix_weight_up")?,
                     None,
@@ -179,6 +186,8 @@ mod gpu {
             })
         }
 
+        /// Encode logits and return the residual streams they read, which
+        /// remain valid for the following draft step.
         pub(crate) fn encode_device(
             &self,
             batch: &mut Batch,
@@ -195,16 +204,42 @@ mod gpu {
             // encoded in this stream before their consumers.
             let hidden = unsafe { self.residual.encode_device(batch, residual, pending)? };
             status.encode_bf16(batch, &hidden.mixed)?;
-            unsafe {
-                self.head.encode(
-                    batch,
-                    &hidden.mixed,
-                    logits,
-                    crate::kquant::OutputPrecision::Bf16,
-                )?;
-            }
+            self.encode_vocabulary(batch, &hidden.mixed, logits)?;
             status.encode_bf16(batch, logits)?;
-            Ok(logits.clone())
+            Ok(hidden.updated)
+        }
+
+        /// Score the first `rows` vocabulary entries of one mixed row.
+        pub(crate) fn encode_vocabulary_prefix(
+            &self,
+            batch: &mut Batch,
+            mixed: &Buffer,
+            logits: &Buffer,
+            rows: usize,
+        ) -> Result<()> {
+            // SAFETY: The head checks its extents, and the row producer
+            // precedes this reader on the caller's ordered stream.
+            unsafe { self.head.encode_prefix_bf16(batch, mixed, logits, rows) }
+        }
+
+        /// Project one mixed row through the shared vocabulary head.
+        pub(crate) fn encode_vocabulary(
+            &self,
+            batch: &mut Batch,
+            mixed: &Buffer,
+            logits: &Buffer,
+        ) -> Result<()> {
+            // SAFETY: The head checks its extents, and the row producer
+            // precedes this reader on the caller's ordered stream.
+            unsafe {
+                self.head
+                    .encode(batch, mixed, logits, crate::kquant::OutputPrecision::Bf16)
+            }
+        }
+
+        /// Operators a two-row head reuses without copying weights.
+        pub(crate) fn shared_parts(&self) -> (&HcBlock, &DenseMatvec) {
+            (&self.residual, &self.head)
         }
 
         pub(crate) fn encode_last_row(
@@ -270,13 +305,9 @@ mod gpu {
     ) -> Result<HcBlock> {
         let weight = |name: &str| package.direct_weight(&format!("{path}.{name}"));
         let norm = weight("hc_norm")?;
-        ensure!(
-            norm.format == WeightFormat::Bf16 && norm.shape == [10240],
-            "decoder residual norm must be BF16 with four 2560-wide branches"
-        );
-        HcBlock::new(
+        HcBlock::from_weights(
             metal,
-            &norm.bytes,
+            &norm,
             &weight("input_mix_weight_down")?,
             &weight("input_mix_weight_up")?,
             Some(&weight("block_inject_weight")?),

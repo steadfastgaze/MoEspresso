@@ -21,7 +21,8 @@ pub const TOKEN_BYTES: usize = KV_HEADS * HEAD_DIM * 2;
 pub const SINK_BYTES: usize = SINK_TOKENS * TOKEN_BYTES;
 pub const TAIL_BYTES: usize = TAIL_CAPACITY * TOKEN_BYTES;
 /// One encoder-owned seal workspace, shared by ordered layers and requests.
-pub const DEVICE_SEAL_WORKSPACE_BYTES: usize = 1_060_872;
+pub const DEVICE_SEAL_WORKSPACE_BYTES: usize = 16_973_952;
+const SEAL_BATCH_RECORDS: usize = 16;
 const MAX_CONTEXT_TOKENS: usize = 262_144;
 const MAX_SELECTED_ROWS: usize = u32::MAX as usize / (KV_HEADS * HEAD_DIM);
 
@@ -53,6 +54,23 @@ pub fn partition(frontier: usize) -> (usize, usize, usize) {
         SINK_TOKENS + eligible / TILE_TOKENS * TILE_TOKENS
     };
     (sink, body, body)
+}
+
+/// Every newly sealed row must still reside in the committed physical ring.
+/// Sealing before the raw append is safe only while its destinations are
+/// unique and none of its source rows comes from the pending chunk.
+fn committed_seal_range(frontier: usize, rows: usize) -> Option<std::ops::Range<usize>> {
+    if rows == 0 || rows > EXACT_SUFFIX {
+        return None;
+    }
+    let next = frontier.checked_add(rows)?;
+    let start = partition(frontier).1;
+    let end = partition(next).1;
+    (start >= SINK_TOKENS
+        && end > start
+        && end <= frontier
+        && frontier.checked_sub(start)? <= TAIL_CAPACITY)
+        .then_some(start..end)
 }
 
 fn record_growth_target(
@@ -561,7 +579,7 @@ pub struct KvarnSelectedRows {
 mod gpu {
     use super::{
         DEVICE_SEAL_WORKSPACE_BYTES, HEAD_DIM, KV_HEADS, KvarnSelectedRows, KvarnState,
-        SINK_TOKENS, TILE_RECORD_BYTES, TILE_TOKENS,
+        SEAL_BATCH_RECORDS, SINK_TOKENS, TILE_RECORD_BYTES, TILE_TOKENS,
     };
     use crate::metal::{Batch, Binding, Buffer, Metal, Pipeline};
     use anyhow::{Context, Result, ensure};
@@ -598,21 +616,24 @@ mod gpu {
     }
 
     impl NormalizeScratch {
-        fn new(metal: &Metal, rows: usize, cols: usize) -> Result<Self> {
+        fn new(metal: &Metal, rows: usize, cols: usize, heads: usize) -> Result<Self> {
             ensure!(
-                [128, 256].contains(&rows) && [128, 256].contains(&cols),
+                [128, 256].contains(&rows)
+                    && [128, 256].contains(&cols)
+                    && (KV_HEADS..=KV_HEADS * SEAL_BATCH_RECORDS).contains(&heads)
+                    && heads.is_multiple_of(KV_HEADS),
                 "KVarN normalization workspace geometry differs"
             );
             Ok(Self {
-                current: metal.shared_buffer(KV_HEADS * HEAD_DIM * TILE_TOKENS * 4)?,
-                balanced: metal.shared_buffer(KV_HEADS * HEAD_DIM * TILE_TOKENS * 4)?,
-                col_std: metal.shared_buffer(KV_HEADS * cols * 4)?,
-                row_std: metal.shared_buffer(KV_HEADS * rows * 4)?,
-                log_col: metal.shared_buffer(KV_HEADS * cols * 4)?,
-                log_row: metal.shared_buffer(KV_HEADS * rows * 4)?,
-                best_col: metal.shared_buffer(KV_HEADS * cols * 4)?,
-                best_row: metal.shared_buffer(KV_HEADS * rows * 4)?,
-                best_score: metal.shared_buffer(KV_HEADS * 4)?,
+                current: metal.shared_buffer(heads * HEAD_DIM * TILE_TOKENS * 4)?,
+                balanced: metal.shared_buffer(heads * HEAD_DIM * TILE_TOKENS * 4)?,
+                col_std: metal.shared_buffer(heads * cols * 4)?,
+                row_std: metal.shared_buffer(heads * rows * 4)?,
+                log_col: metal.shared_buffer(heads * cols * 4)?,
+                log_row: metal.shared_buffer(heads * rows * 4)?,
+                best_col: metal.shared_buffer(heads * cols * 4)?,
+                best_row: metal.shared_buffer(heads * rows * 4)?,
+                best_score: metal.shared_buffer(heads * 4)?,
             })
         }
 
@@ -643,9 +664,16 @@ mod gpu {
     impl SealScratch {
         fn new(metal: &Metal) -> Result<Self> {
             let scratch = Self {
-                keys: metal.shared_buffer(KV_HEADS * HEAD_DIM * TILE_TOKENS * 4)?,
-                values: metal.shared_buffer(KV_HEADS * HEAD_DIM * TILE_TOKENS * 4)?,
-                normalize: NormalizeScratch::new(metal, HEAD_DIM, HEAD_DIM)?,
+                keys: metal
+                    .shared_buffer(SEAL_BATCH_RECORDS * KV_HEADS * HEAD_DIM * TILE_TOKENS * 4)?,
+                values: metal
+                    .shared_buffer(SEAL_BATCH_RECORDS * KV_HEADS * HEAD_DIM * TILE_TOKENS * 4)?,
+                normalize: NormalizeScratch::new(
+                    metal,
+                    HEAD_DIM,
+                    HEAD_DIM,
+                    SEAL_BATCH_RECORDS * KV_HEADS,
+                )?,
             };
             ensure!(
                 scratch.keys.byte_len() + scratch.values.byte_len() + scratch.normalize.byte_len()
@@ -733,6 +761,58 @@ mod gpu {
             record_offset: usize,
             status: &Buffer,
         ) -> Result<()> {
+            self.encode_seals(
+                batch,
+                tail_keys,
+                tail_values,
+                records,
+                tile_start,
+                record_offset,
+                1,
+                status,
+            )
+        }
+
+        /// Pack a bounded group of independent records before reusing the fixed
+        /// workspace, once the caller has proved that all source rows are still
+        /// committed.
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn encode_seals(
+            &self,
+            batch: &mut Batch,
+            tail_keys: &Buffer,
+            tail_values: &Buffer,
+            records: &Buffer,
+            tile_start: usize,
+            record_offset: usize,
+            count: usize,
+            status: &Buffer,
+        ) -> Result<()> {
+            ensure!(
+                (1..=SEAL_BATCH_RECORDS).contains(&count),
+                "KVarN seal batch extent differs"
+            );
+            ensure!(
+                tile_start >= SINK_TOKENS && tile_start.is_multiple_of(TILE_TOKENS),
+                "KVarN seal source alignment differs"
+            );
+            ensure!(
+                tile_start
+                    .checked_add(count * TILE_TOKENS)
+                    .is_some_and(|end| end <= super::MAX_CONTEXT_TOKENS),
+                "KVarN seal source exceeds context geometry"
+            );
+            ensure!(
+                tail_keys.byte_len() >= super::TAIL_BYTES
+                    && tail_values.byte_len() >= super::TAIL_BYTES
+                    && status.byte_len() >= 4
+                    && record_offset.is_multiple_of(TILE_RECORD_BYTES)
+                    && record_offset
+                        .checked_add(count * TILE_RECORD_BYTES)
+                        .is_some_and(|end| end <= records.byte_len()),
+                "KVarN seal source or target extent differs"
+            );
+            let heads = count * KV_HEADS;
             if self.seal_scratch.get().is_none() {
                 let _ = self.seal_scratch.set(SealScratch::new(&self.metal)?);
             }
@@ -751,7 +831,7 @@ mod gpu {
                     &kernels.prepare,
                     &[tail_keys, tail_values, &scratch.keys, &scratch.values],
                     &tile_start,
-                    KV_HEADS * TILE_TOKENS * HEAD_DIM,
+                    heads * TILE_TOKENS * HEAD_DIM,
                     HEAD_DIM,
                 )?;
             }
@@ -760,6 +840,7 @@ mod gpu {
                 &scratch.keys,
                 HEAD_DIM,
                 TILE_TOKENS,
+                heads,
                 &scratch.normalize,
             )?;
             unsafe {
@@ -774,7 +855,7 @@ mod gpu {
                         status,
                     ],
                     &record_offset,
-                    KV_HEADS * HEAD_DIM / 2,
+                    heads * HEAD_DIM / 2,
                     128,
                 )?;
             }
@@ -783,6 +864,7 @@ mod gpu {
                 &scratch.values,
                 TILE_TOKENS,
                 HEAD_DIM,
+                heads,
                 &scratch.normalize,
             )?;
             unsafe {
@@ -797,7 +879,7 @@ mod gpu {
                         status,
                     ],
                     &record_offset,
-                    KV_HEADS * TILE_TOKENS,
+                    heads * TILE_TOKENS,
                     128,
                 )?;
             }
@@ -863,8 +945,8 @@ mod gpu {
             rows: usize,
             cols: usize,
         ) -> Result<(Buffer, Buffer, Buffer)> {
-            let scratch = NormalizeScratch::new(&self.metal, rows, cols)?;
-            self.encode_normalize_into(batch, input, rows, cols, &scratch)?;
+            let scratch = NormalizeScratch::new(&self.metal, rows, cols, KV_HEADS)?;
+            self.encode_normalize_into(batch, input, rows, cols, KV_HEADS, &scratch)?;
             Ok((scratch.balanced, scratch.best_col, scratch.best_row))
         }
 
@@ -874,6 +956,7 @@ mod gpu {
             input: &Buffer,
             rows: usize,
             cols: usize,
+            heads: usize,
             scratch: &NormalizeScratch,
         ) -> Result<()> {
             ensure!(
@@ -881,9 +964,18 @@ mod gpu {
                 "KVarN normalization geometry differs"
             );
             ensure!(
-                input.byte_len() >= KV_HEADS * rows * cols * 4
-                    && scratch.col_std.byte_len() >= KV_HEADS * cols * 4
-                    && scratch.row_std.byte_len() >= KV_HEADS * rows * 4,
+                (KV_HEADS..=KV_HEADS * SEAL_BATCH_RECORDS).contains(&heads)
+                    && heads.is_multiple_of(KV_HEADS)
+                    && input.byte_len() >= heads * rows * cols * 4
+                    && scratch.current.byte_len() >= heads * rows * cols * 4
+                    && scratch.balanced.byte_len() >= heads * rows * cols * 4
+                    && [&scratch.col_std, &scratch.log_col, &scratch.best_col]
+                        .iter()
+                        .all(|b| b.byte_len() >= heads * cols * 4)
+                    && [&scratch.row_std, &scratch.log_row, &scratch.best_row]
+                        .iter()
+                        .all(|b| b.byte_len() >= heads * rows * 4)
+                    && scratch.best_score.byte_len() >= heads * 4,
                 "KVarN normalization device source or workspace differs"
             );
             let dims = [
@@ -892,11 +984,11 @@ mod gpu {
             ]
             .concat();
             let s = scratch;
-            let matrix_grid = KV_HEADS * rows * cols;
-            let col_log_grid = KV_HEADS * cols;
-            let row_log_grid = KV_HEADS * rows;
-            let col_grid = KV_HEADS * (cols / 32) * 256;
-            let row_grid = KV_HEADS * (rows / 4) * 32;
+            let matrix_grid = heads * rows * cols;
+            let col_log_grid = heads * cols;
+            let row_log_grid = heads * rows;
+            let col_grid = heads * (cols / 32) * 256;
+            let row_grid = heads * (rows / 4) * 32;
             // SAFETY: Fixed geometry preserves the eight-iteration
             // graph. Each output has exclusive per-head ownership, and scratch
             // is reused only after its preceding consumers on this stream.
@@ -937,7 +1029,7 @@ mod gpu {
                     &self.score_init,
                     &[&s.col_std, &s.row_std, &s.best_score],
                     &dims,
-                    KV_HEADS,
+                    heads,
                     1,
                 )?;
                 for _ in 0..8 {
@@ -1018,7 +1110,7 @@ mod gpu {
                             &s.best_score,
                         ],
                         &dims,
-                        KV_HEADS,
+                        heads,
                         1,
                     )?;
                 }
@@ -1276,6 +1368,62 @@ pub use gpu::KvarnEncoder;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn committed_seal_plan_matches_scalar_eligibility_and_ring_ownership() {
+        let mut frontiers = vec![
+            0,
+            127,
+            128,
+            255,
+            256,
+            257,
+            8191,
+            8320,
+            8447,
+            8448,
+            8575,
+            16512,
+            16513,
+            MAX_CONTEXT_TOKENS - EXACT_SUFFIX,
+        ];
+        frontiers.extend(8448..8576);
+        frontiers.extend((0..65).map(|i| 8447 + i * TILE_TOKENS));
+        for frontier in frontiers {
+            for rows in [0, 1, 127, 128, 129, 385, 513, 2048, 8192, 8193] {
+                // Enumerate the per-row seal schedule independently of
+                // partition(), including its first eligibility boundary.
+                let first = SINK_TOKENS + EXACT_SUFFIX + TILE_TOKENS - 1;
+                let sources: Vec<_> = (frontier..frontier + rows)
+                    .filter(|&position| {
+                        position >= first && (position - first).is_multiple_of(TILE_TOKENS)
+                    })
+                    .map(|position| SINK_TOKENS + (position - first) / TILE_TOKENS * TILE_TOKENS)
+                    .collect();
+                let expected = (rows > 0
+                    && rows <= EXACT_SUFFIX
+                    && !sources.is_empty()
+                    && sources.iter().all(|&start| {
+                        start + TILE_TOKENS <= frontier && frontier - start <= TAIL_CAPACITY
+                    }))
+                .then(|| sources[0]..sources[sources.len() - 1] + TILE_TOKENS);
+                let actual = committed_seal_range(frontier, rows);
+                assert_eq!(actual, expected, "frontier={frontier} rows={rows}");
+                if let Some(range) = actual {
+                    let slots: std::collections::HashSet<_> = range
+                        .clone()
+                        .map(|logical| (logical - SINK_TOKENS) % TAIL_CAPACITY)
+                        .collect();
+                    assert_eq!(slots.len(), range.len());
+                }
+            }
+        }
+        assert!(committed_seal_range(usize::MAX, 1).is_none());
+        assert_eq!(committed_seal_range(255, 8192), None);
+        assert_eq!(committed_seal_range(256, 8192), Some(128..256));
+        assert_eq!(committed_seal_range(257, 8192), Some(128..256));
+        assert_eq!(committed_seal_range(255, 8193), None);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

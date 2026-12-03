@@ -23,6 +23,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 mod device_greedy;
+mod drafter;
 mod expert_capacity;
 mod prefill;
 mod prefix_cache;
@@ -57,6 +58,86 @@ impl Residual {
     fn pending(&self) -> Option<(&Buffer, &Buffer)> {
         self.pending.as_ref().map(|(o, i)| (o, i))
     }
+}
+
+/// Encode one sparse-attention layer for one token at `position`.
+#[allow(clippy::too_many_arguments)]
+fn encode_qsa_layer(
+    block: &mut QsaBlock,
+    state: &mut QsaState,
+    stream: &mut crate::metal::Stream,
+    residual: &Residual,
+    position: usize,
+    mode: RoutingMode,
+    event_decode: bool,
+    encoder: &KvarnEncoder,
+    status: &DeviceStatus,
+) -> Result<(Residual, u32)> {
+    let batch = stream.batch()?;
+    // SAFETY: Device residual dependencies precede this layer in the single
+    // ordered stream. HC checks fixed extents.
+    let read = unsafe {
+        block
+            .attention_read
+            .encode_device(batch, &residual.value, residual.pending())?
+    };
+    block
+        .projection
+        .encode_device(batch, &read.mixed, [position as i64; 3])?;
+    block.projection.encode_validation(batch, status)?;
+    let (raw_index_key, index_queries) = block.projection.index_buffers();
+    let selected = block.index.encode_step_device(
+        batch,
+        &mut state.index,
+        raw_index_key,
+        index_queries,
+        status,
+    )?;
+    let (queries, gate, keys, values) = block.projection.attention_buffers();
+    let attended = block.attention.encode_pending_online_device(
+        batch,
+        &state.kv,
+        &selected.ids,
+        &selected.valid,
+        &selected.count,
+        &selected.status,
+        queries,
+        gate,
+        keys,
+        values,
+        status,
+    )?;
+    state.kv.encode_append_token(batch, encoder, keys, values)?;
+    let mlp_read = unsafe {
+        block.mlp_read.encode_device(
+            batch,
+            &read.updated,
+            Some((
+                &attended,
+                read.injection.as_ref().context("QSA injection missing")?,
+            )),
+        )?
+    };
+    status.encode_bf16(batch, &mlp_read.updated)?;
+    let output = if event_decode {
+        block
+            .mlp
+            .enqueue_device(stream, &mlp_read.mixed, mode, status)?
+    } else {
+        block
+            .mlp
+            .run_device(stream, &mlp_read.mixed, mode, status)?
+    };
+    Ok((
+        Residual {
+            value: mlp_read.updated,
+            pending: Some((
+                output.output,
+                mlp_read.injection.context("MLP injection missing")?,
+            )),
+        },
+        output.changed_routes,
+    ))
 }
 
 struct GraphScratch {
@@ -134,6 +215,10 @@ enum ProducerSpan {
         mode: RoutingMode,
         count: usize,
     },
+    /// Target rows committed by one narrow speculative verification.
+    Verified {
+        width: usize,
+    },
     /// Committed state restored without replaying its historical operations.
     Restored {
         count: usize,
@@ -143,7 +228,7 @@ enum ProducerSpan {
 impl ProducerSpan {
     fn width(self) -> usize {
         match self {
-            Self::Prefill { width } => width,
+            Self::Prefill { width } | Self::Verified { width } => width,
             Self::Steps { count, .. } | Self::Restored { count } => count,
         }
     }
@@ -176,6 +261,8 @@ pub struct Session {
     logits_device: Buffer,
     last_logits_bf16: OnceCell<Vec<u16>>,
     producer_spans: Vec<ProducerSpan>,
+    draft: Option<QsaState>,
+    speculation: drafter::Speculation,
 }
 
 /// Borrowed logical state at a committed layer frontier.
@@ -376,6 +463,7 @@ pub struct Engine {
     identity: Rc<()>,
     cache_identity: Rc<()>,
     package_manifest_digest: [u8; 32],
+    cache_producer_version: u32,
     metal: Metal,
     config: QwenConfig,
     expert_capacity: usize,
@@ -388,11 +476,25 @@ pub struct Engine {
     prefill: prefill::Prefill,
     graph: GraphScratch,
     greedy: device_greedy::DeviceGreedy,
+    verified_ple: Option<crate::ple::PleRollback>,
+    drafter: Option<drafter::Drafter>,
+    step_streams: Option<Buffer>,
+    verified_logits: Option<Buffer>,
     sampling_preparation: Option<MetalSamplingPreparation>,
 }
 pub struct TokenOutput {
     pub logits_bf16: Vec<u16>,
     pub changed_routes: u32,
+    pub frontier: usize,
+}
+
+const VOCABULARY: usize = 248_320;
+const MTP_SOURCE: &str = include_str!("../kernels/metal/mtp.metal");
+
+/// Top tokens after each row of one speculative target pass, while the full
+/// logits stay on the device for `verified_logits_bf16`.
+pub struct VerifiedRows {
+    pub tokens: [u32; 3],
     pub frontier: usize,
 }
 
@@ -491,6 +593,13 @@ fn service_event_demand(layers: &mut [Layer], start: usize) -> Result<u32> {
     Ok(changed_routes)
 }
 
+fn layer_mlp(layer: &mut Layer) -> &mut Qwen4Mlp {
+    match layer {
+        Layer::Gdn(block) => block.mlp_mut(),
+        Layer::Qsa(block) => &mut block.mlp,
+    }
+}
+
 #[test]
 fn prefill_is_unbiased_and_decode_keeps_first_two_layers_original() {
     for layer in 0..48 {
@@ -510,6 +619,22 @@ fn prefill_is_unbiased_and_decode_keeps_first_two_layers_original() {
 }
 
 impl Engine {
+    fn reset_expert_status(&mut self) -> Result<()> {
+        // The serialized owner starts the next operation only after the previous
+        // stream retires, and status writes also reject outstanding GPU readers.
+        for layer in &mut self.layers {
+            let mlp = match layer {
+                Layer::Gdn(block) => block.mlp_mut(),
+                Layer::Qsa(block) => &mut block.mlp,
+            };
+            if mlp.experts_mut().is_gguf() {
+                mlp.check_expert_quiescent()?;
+                mlp.experts_mut().reset_gguf_status()?;
+            }
+        }
+        Ok(())
+    }
+
     fn decode_backing_growth(&self, session: &Session) -> Result<bool> {
         for state in &session.layers {
             if let LayerState::Qsa(state) = state
@@ -724,6 +849,7 @@ impl Engine {
             cache_identity: Rc::new(()),
             _expert_row_workspace: expert_row_workspace,
             package_manifest_digest: package.manifest_digest(),
+            cache_producer_version: snapshot::producer_version(package.gguf_model().is_some()),
             metal,
             config,
             expert_capacity,
@@ -736,6 +862,10 @@ impl Engine {
             prefill,
             graph,
             greedy,
+            verified_ple: None,
+            drafter: None,
+            step_streams: None,
+            verified_logits: None,
             sampling_preparation: None,
         })
     }
@@ -771,6 +901,8 @@ impl Engine {
             logits_device: self.metal.shared_buffer(248_320 * 2)?,
             last_logits_bf16: OnceCell::new(),
             producer_spans: Vec::new(),
+            draft: None,
+            speculation: Default::default(),
         })
     }
 
@@ -788,12 +920,131 @@ impl Engine {
         })
     }
 
+    /// Consume two or three tokens in one target pass, keeping logits and the
+    /// top token for every row. Routing follows `mode` in a bounded pool.
+    pub fn verify_rows(
+        &mut self,
+        tokens: &[u32],
+        mode: RoutingMode,
+        session: &mut Session,
+    ) -> Result<VerifiedRows> {
+        ensure!(
+            (2..=3).contains(&tokens.len()),
+            "verification covers two or three rows"
+        );
+        self.prepare_verifier()?;
+        let logits = self
+            .verified_logits
+            .clone()
+            .context("verified logits are absent")?;
+        self.verified_ple = Some(session.ple.verify_save(tokens.len())?);
+        self.prefill.set_verifier(Some(mode))?;
+        self.graph.status.set_verifier(true);
+        let output =
+            autoreleasepool(|_| self.chunk_inner(tokens, session, None, None, Some(&logits)));
+        self.graph.status.set_verifier(false);
+        self.prefill.set_verifier(None)?;
+        let output = output?.context("uncancellable verification did not complete")?;
+        let mut last = vec![0u8; VOCABULARY * 2];
+        logits.read_bytes((tokens.len() - 1) * VOCABULARY * 2, &mut last)?;
+        session.logits_device.write_bytes(0, &last)?;
+        Ok(VerifiedRows {
+            tokens: self.prefill.verified_tokens(tokens.len())?,
+            frontier: output.frontier,
+        })
+    }
+
+    /// Allocate verification state before the first request needs it.
+    pub(crate) fn prepare_verifier(&mut self) -> Result<()> {
+        if self.verified_logits.is_none() {
+            self.verified_logits = Some(self.metal.shared_buffer(3 * VOCABULARY * 2)?);
+        }
+        for layer in &mut self.layers {
+            layer_mlp(layer).prepare_verify_handoff()?;
+        }
+        self.prefill.prepare_verifier(&self.head)
+    }
+
+    /// Full logits after one row of the latest verification.
+    pub fn verified_logits_bf16(&self, row: usize) -> Result<Vec<u16>> {
+        ensure!(row < 3, "verification has at most three rows");
+        let logits = self.verified_logits.as_ref().context("no verified rows")?;
+        let mut words = vec![0u8; VOCABULARY * 2];
+        logits.read_bytes(row * VOCABULARY * 2, &mut words)?;
+        Ok(words
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|word| u16::from_le_bytes(*word))
+            .collect())
+    }
+
+    /// Undo all but the first `kept` rows of the latest `verify_rows`, leaving
+    /// the last kept row's logits current.
+    pub fn keep_verified_rows(&mut self, kept: usize, session: &mut Session) -> Result<()> {
+        let saved = self
+            .verified_ple
+            .take()
+            .context("no verified rows can be undone")?;
+        let Some(&ProducerSpan::Verified { width: rows }) = session.producer_spans.last() else {
+            anyhow::bail!("session did not end in verified rows");
+        };
+        ensure!(
+            (1..rows).contains(&kept),
+            "kept rows must leave a row to undo"
+        );
+        let frontier = session.frontier()?;
+        let first = frontier - rows;
+        let tokens = session.consumed_tokens[first..].to_vec();
+        self.prefill.rewind_gdn(session, rows, kept)?;
+        session.ple.rewind_verified_rows(&saved, &tokens, kept)?;
+        for state in &mut session.layers {
+            if let LayerState::Qsa(state) = state {
+                state
+                    .index
+                    .rewind_verified_rows(first as u64, (first + kept) as u64)?;
+                state.kv.rewind_verified_rows(rows - kept)?;
+            }
+        }
+        session.consumed_tokens.truncate(first + kept);
+        session.frontier = first + kept;
+        *session.producer_spans.last_mut().expect("checked span") =
+            ProducerSpan::Verified { width: kept };
+        let logits = self.verified_logits.as_ref().context("no verified rows")?;
+        let mut row = vec![0u8; VOCABULARY * 2];
+        logits.read_bytes((kept - 1) * VOCABULARY * 2, &mut row)?;
+        session.logits_device.write_bytes(0, &row)?;
+        session.last_logits_bf16.take();
+        for state in &session.layers {
+            ensure!(
+                state.frontier()? == session.frontier,
+                "undone rows left layers at different frontiers"
+            );
+        }
+        ensure!(
+            session.ple.offset == session.frontier as u64,
+            "undone rows left PLE at another frontier"
+        );
+        Ok(())
+    }
+
     fn prefill_chunk_inner(
         &mut self,
         tokens: &[u32],
         session: &mut Session,
         greedy: Option<(&[u32], SamplingOptions)>,
+        control: Option<&mut GenerationControl<'_>>,
+    ) -> Result<Option<GenerationStep>> {
+        self.chunk_inner(tokens, session, greedy, control, None)
+    }
+
+    fn chunk_inner(
+        &mut self,
+        tokens: &[u32],
+        session: &mut Session,
+        greedy: Option<(&[u32], SamplingOptions)>,
         mut control: Option<&mut GenerationControl<'_>>,
+        pair_logits: Option<&Buffer>,
     ) -> Result<Option<GenerationStep>> {
         ensure!(
             !tokens.is_empty() && tokens.len() <= self.prefill_chunk_size(),
@@ -827,6 +1078,7 @@ impl Engine {
                 "layer differs from session frontier"
             );
         }
+        self.reset_expert_status()?;
         session.valid = false;
         let mut last_control = Instant::now();
         let mut progress =
@@ -846,6 +1098,14 @@ impl Engine {
                 &self.graph.status,
                 &mut progress,
             )?;
+            // A verified layer on a bounded pool waits on the device for its
+            // expert rows, which are served once the next layer is queued
+            // behind it.
+            if index > 0 {
+                layer_mlp(&mut self.layers[index - 1])
+                    .service_verify_demand()
+                    .with_context(|| format!("verified expert demand at layer {}", index - 1))?;
+            }
             if let Some(control) = control.as_deref_mut() {
                 if (control.cancelled)() {
                     progress.stream.abort_and_wait()?;
@@ -867,11 +1127,17 @@ impl Engine {
                 }
             }
         }
+        if let Some(last) = self.layers.last_mut() {
+            layer_mlp(last)
+                .service_verify_demand()
+                .context("verified expert demand at the last layer")?;
+        }
         self.prefill.finish(
             session,
             &self.head,
             &self.graph.status,
             greedy.map(|(history, options)| (&mut self.greedy, history, options)),
+            pair_logits,
             &mut progress,
         )?;
         let selected_id = if greedy.is_some() {
@@ -889,13 +1155,13 @@ impl Engine {
             session.ple.offset == next as u64,
             "prefill PLE did not advance to next frontier"
         );
-        session.commit_device_output(
-            tokens,
-            ProducerSpan::Prefill {
-                width: tokens.len(),
-            },
-            next,
-        )?;
+        let width = tokens.len();
+        let producer = if pair_logits.is_some() {
+            ProducerSpan::Verified { width }
+        } else {
+            ProducerSpan::Prefill { width }
+        };
+        session.commit_device_output(tokens, producer, next)?;
         Ok(Some(GenerationStep {
             changed_routes: 0,
             frontier: next,
@@ -958,6 +1224,7 @@ impl Engine {
         let mut embedding = vec![0u16; 2560];
         self.embedding.lookup_into(&[token], &mut embedding)?;
         self.graph.status.reset()?;
+        self.reset_expert_status()?;
         self.graph
             .input
             .write_bytes(0, &bytes(&embedding).repeat(4))?;
@@ -1026,81 +1293,19 @@ impl Engine {
                         }
                     }
                     (Layer::Qsa(block), LayerState::Qsa(state)) => {
-                        let batch = stream.batch()?;
-                        // SAFETY: Device residual dependencies precede this layer
-                        // in the single ordered stream. HC checks fixed extents.
-                        let read = unsafe {
-                            block.attention_read.encode_device(
-                                batch,
-                                &residual.value,
-                                residual.pending(),
-                            )?
-                        };
-                        block
-                            .projection
-                            .encode_device(batch, &read.mixed, [frontier as i64; 3])?;
-                        block
-                            .projection
-                            .encode_validation(batch, &self.graph.status)?;
-                        let (raw_index_key, index_queries) = block.projection.index_buffers();
-                        let selected = block.index.encode_step_device(
-                            batch,
-                            &mut state.index,
-                            raw_index_key,
-                            index_queries,
+                        let (next, changed) = encode_qsa_layer(
+                            block,
+                            state,
+                            &mut stream,
+                            &residual,
+                            frontier,
+                            mode,
+                            event_decode,
+                            &self.kv_encoder,
                             &self.graph.status,
                         )?;
-                        let (queries, gate, keys, values) = block.projection.attention_buffers();
-                        let attended = block.attention.encode_pending_online_device(
-                            batch,
-                            &state.kv,
-                            &selected.ids,
-                            &selected.valid,
-                            &selected.count,
-                            &selected.status,
-                            queries,
-                            gate,
-                            keys,
-                            values,
-                            &self.graph.status,
-                        )?;
-                        state
-                            .kv
-                            .encode_append_token(batch, &self.kv_encoder, keys, values)?;
-                        let mlp_read = unsafe {
-                            block.mlp_read.encode_device(
-                                batch,
-                                &read.updated,
-                                Some((
-                                    &attended,
-                                    read.injection.as_ref().context("QSA injection missing")?,
-                                )),
-                            )?
-                        };
-                        self.graph.status.encode_bf16(batch, &mlp_read.updated)?;
-                        let output = if event_decode {
-                            block.mlp.enqueue_device(
-                                &mut stream,
-                                &mlp_read.mixed,
-                                mode,
-                                &self.graph.status,
-                            )?
-                        } else {
-                            block.mlp.run_device(
-                                &mut stream,
-                                &mlp_read.mixed,
-                                mode,
-                                &self.graph.status,
-                            )?
-                        };
-                        changed_routes += output.changed_routes;
-                        Residual {
-                            value: mlp_read.updated,
-                            pending: Some((
-                                output.output,
-                                mlp_read.injection.context("MLP injection missing")?,
-                            )),
-                        }
+                        changed_routes += changed;
+                        next
                     }
                     _ => anyhow::bail!("decoder and session layer types differ"),
                 };
@@ -1116,13 +1321,13 @@ impl Engine {
                 serviced_layers += layer_window.len();
             }
         }
-        self.head.encode_device(
+        self.step_streams = Some(self.head.encode_device(
             stream.batch()?,
             &residual.value,
             residual.pending(),
             &self.graph.status,
             &session.logits_device,
-        )?;
+        )?);
         if let Some((history, options)) = greedy {
             self.greedy.encode(
                 stream.batch()?,
@@ -1248,19 +1453,44 @@ impl Engine {
                 self.greedy.read_id()
             } else {
                 let row = session.read_logits_bf16_transient()?;
-                if self.sampling_preparation.is_none() {
-                    self.sampling_preparation =
-                        Some(MetalSamplingPreparation::new(&self.metal, row.len())?);
-                }
-                sampler.sample_id(
-                    self.sampling_preparation
-                        .as_mut()
-                        .expect("sampling preparation initialized"),
-                    &row,
-                    history,
-                )
+                self.sample_row(&row, history, sampler)
             }
         })
+    }
+
+    /// Draw from one verified row, on the sparse path when the options allow.
+    pub(crate) fn sample_verified(
+        &mut self,
+        row: usize,
+        top: u32,
+        history: &[u32],
+        sampler: &mut Sampler,
+    ) -> Result<u32> {
+        let logits = self.verified_logits_bf16(row)?;
+        match sampler.sample_sparse(&logits, top)? {
+            Some(token) => Ok(token),
+            None => self.sample_row(&logits, history, sampler),
+        }
+    }
+
+    /// Draw from one row of logits with the request's sampler.
+    pub(crate) fn sample_row(
+        &mut self,
+        row: &[u16],
+        history: &[u32],
+        sampler: &mut Sampler,
+    ) -> Result<u32> {
+        if self.sampling_preparation.is_none() {
+            self.sampling_preparation =
+                Some(MetalSamplingPreparation::new(&self.metal, row.len())?);
+        }
+        sampler.sample_id(
+            self.sampling_preparation
+                .as_mut()
+                .expect("sampling preparation initialized"),
+            row,
+            history,
+        )
     }
 }
 
@@ -1274,6 +1504,340 @@ mod failure_recovery_tests {
     use crate::sampling::SamplingOptions;
     use crate::sampling::{MetalSamplingPreparation, Sampler};
     use crate::tokenizer::TextTokenizer;
+
+    #[test]
+    #[ignore = "requires MOESPRESSO_TEST_PACKAGE and exclusive GPU ownership"]
+    fn gguf_verified_rows_match_serial_decode_choices() -> Result<()> {
+        let package = Package::open(std::env::var("MOESPRESSO_TEST_PACKAGE")?)?;
+        let tokenizer = TextTokenizer::load(&package)?;
+        let tokens =
+            tokenizer.encode(&"The verifier reads a long passage of plain text. ".repeat(40))?;
+        let (prefix, pairs) = (256, 32);
+        ensure!(tokens.len() >= prefix + 2 * pairs);
+        let mut engine = Engine::load(&package, 512, prefix + 2 * pairs + 8)?;
+        let start = |engine: &mut Engine| -> Result<Session> {
+            let mut session = engine.start_session()?;
+            engine.prefill_chunk(&tokens[..prefix], &mut session)?;
+            Ok(session)
+        };
+        let argmax = |logits: &[u16]| {
+            logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| {
+                    bf16::from_bits(*a.1)
+                        .to_f32()
+                        .total_cmp(&bf16::from_bits(*b.1).to_f32())
+                })
+                .map(|(index, _)| index)
+        };
+        let mut serial = start(&mut engine)?;
+        let mut verified = start(&mut engine)?;
+        let (mut compared, mut matched) = (0, 0);
+        for pair in tokens[prefix..prefix + 2 * pairs].as_chunks::<2>().0 {
+            let first = engine.step(pair[0], RoutingMode::Unbiased, &mut serial)?;
+            let second = engine.step(pair[1], RoutingMode::Unbiased, &mut serial)?;
+            let output = engine.verify_rows(pair, RoutingMode::Unbiased, &mut verified)?;
+            ensure!(output.frontier == second.frontier);
+            for (reference, candidate, top) in [
+                (&first.logits_bf16, 0, output.tokens[0]),
+                (&second.logits_bf16, 1, output.tokens[1]),
+            ] {
+                ensure!(argmax(&engine.verified_logits_bf16(candidate)?) == Some(top as usize));
+                compared += 1;
+                matched += usize::from(argmax(reference) == Some(top as usize));
+            }
+        }
+        println!("verified rows argmax agreement {matched}/{compared}");
+        ensure!(
+            matched * 20 >= compared * 19,
+            "verified rows disagree with serial decode: {matched}/{compared}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires MOESPRESSO_TEST_PACKAGE and exclusive GPU ownership"]
+    fn gguf_three_verified_rows_keep_two_like_serial_decode() -> Result<()> {
+        let package = Package::open(std::env::var("MOESPRESSO_TEST_PACKAGE")?)?;
+        let tokenizer = TextTokenizer::load(&package)?;
+        let tokens =
+            tokenizer.encode(&"The verifier reads a long passage of plain text. ".repeat(40))?;
+        let (prefix, rounds) = (250, 13);
+        ensure!(tokens.len() >= prefix + 3 * rounds);
+        let mut engine = Engine::load(&package, 512, prefix + 3 * rounds + 8)?;
+        let argmax = |logits: &[u16]| {
+            logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| {
+                    bf16::from_bits(*a.1)
+                        .to_f32()
+                        .total_cmp(&bf16::from_bits(*b.1).to_f32())
+                })
+                .map(|(index, _)| index)
+        };
+        let mut serial = engine.start_session()?;
+        engine.prefill_chunk(&tokens[..prefix], &mut serial)?;
+        let mut verified = engine.start_session()?;
+        engine.prefill_chunk(&tokens[..prefix], &mut verified)?;
+        let (mut compared, mut matched) = (0, 0);
+        for round in tokens[prefix..prefix + 3 * rounds].as_chunks::<3>().0 {
+            let [a, b, c] = *round;
+            let wrong = (c + 1) % 248_000;
+            let first = engine.step(a, RoutingMode::Unbiased, &mut serial)?;
+            let second = engine.step(b, RoutingMode::Unbiased, &mut serial)?;
+            let third = engine.step(c, RoutingMode::Unbiased, &mut serial)?;
+            let output =
+                engine.verify_rows(&[a, b, wrong], RoutingMode::Unbiased, &mut verified)?;
+            engine.keep_verified_rows(2, &mut verified)?;
+            let continued = engine.step(c, RoutingMode::Unbiased, &mut verified)?;
+            ensure!(verified.frontier()? == serial.frontier()?);
+            for (reference, candidate) in [
+                (argmax(&first.logits_bf16), Some(output.tokens[0] as usize)),
+                (argmax(&second.logits_bf16), Some(output.tokens[1] as usize)),
+                (argmax(&third.logits_bf16), argmax(&continued.logits_bf16)),
+            ] {
+                compared += 1;
+                matched += usize::from(reference == candidate);
+            }
+        }
+        println!("three-row rollback argmax agreement {matched}/{compared}");
+        ensure!(
+            matched * 20 >= compared * 19,
+            "three-row rollback diverged from serial decode: {matched}/{compared}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires MOESPRESSO_TEST_PACKAGE and exclusive GPU ownership"]
+    fn gguf_speculation_reserve_covers_its_allocations() -> Result<()> {
+        let package = Package::open(std::env::var("MOESPRESSO_TEST_PACKAGE")?)?;
+        let context = 4096;
+        let reserve = crate::memory::PackageFootprint::from_package(&package)?
+            .speculation_reserve_bytes(context)?;
+        let mut engine = Engine::load(&package, 16, context)?;
+        let mut session = engine.start_session()?;
+        engine.prefill_chunk(&[1, 2, 3, 4], &mut session)?;
+        let live = |engine: &Engine| -> Result<u64> {
+            Ok(engine.metal.memory_stats()?.live_requested_buffer_bytes)
+        };
+        let before = live(&engine)?;
+        engine.enable_speculation(&package)?;
+        engine.start_draft(&mut session)?;
+        engine.verify_rows(&[5, 6, 7], RoutingMode::CachePrior, &mut session)?;
+        let added = live(&engine)? - before;
+        println!("speculation allocated {added} bytes against a reserve of {reserve}");
+        ensure!(
+            added <= reserve,
+            "speculation allocated {added} bytes beyond its reserve of {reserve}"
+        );
+        Ok(())
+    }
+
+    /// Logits of every verified row, alternating two and three rows.
+    fn verified_logits_at(
+        package: &Package,
+        capacity: usize,
+        rounds: &[&[u32]],
+    ) -> Result<Vec<Vec<u16>>> {
+        let mut engine = Engine::load(package, capacity, 256)?;
+        let mut session = engine.start_session()?;
+        engine.prefill_chunk(&(1..=48).collect::<Vec<_>>(), &mut session)?;
+        let mut logits = Vec::new();
+        for rows in rounds {
+            engine.verify_rows(rows, RoutingMode::Unbiased, &mut session)?;
+            for row in 0..rows.len() {
+                logits.push(engine.verified_logits_bf16(row)?);
+            }
+        }
+        Ok(logits)
+    }
+
+    #[test]
+    #[ignore = "requires MOESPRESSO_TEST_PACKAGE and exclusive GPU ownership"]
+    fn gguf_bounded_verified_rows_match_full_residency() -> Result<()> {
+        let package = Package::open(std::env::var("MOESPRESSO_TEST_PACKAGE")?)?;
+        let tokens: Vec<u32> = (100..130).collect();
+        let rounds: Vec<&[u32]> = tokens
+            .chunks(5)
+            .flat_map(|five| [&five[..2], &five[2..]])
+            .collect();
+        let full = verified_logits_at(&package, 512, &rounds)?;
+        // Sixteen slots take the serial path, 24 slots take the handoff for two
+        // rows only, and 64 slots take it for every round.
+        for capacity in [16, 24, 64] {
+            ensure!(
+                verified_logits_at(&package, capacity, &rounds)? == full,
+                "verified rows at {capacity} slots differ from full residency"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires MOESPRESSO_TEST_PACKAGE and exclusive GPU ownership"]
+    fn gguf_failed_bounded_verification_leaves_the_engine_usable() -> Result<()> {
+        let package = Package::open(std::env::var("MOESPRESSO_TEST_PACKAGE")?)?;
+        // Two rows take the handoff at 24 slots; three rows wait for routes.
+        let mut engine = Engine::load(&package, 24, 256)?;
+        let start = |engine: &mut Engine| -> Result<Session> {
+            let mut session = engine.start_session()?;
+            engine.prefill_chunk(&(1..=48).collect::<Vec<_>>(), &mut session)?;
+            Ok(session)
+        };
+        let rounds = |engine: &mut Engine, session: &mut Session| -> Result<Vec<Vec<u16>>> {
+            let mut logits = Vec::new();
+            for rows in [&[100, 101, 102][..], &[103, 104]] {
+                engine.verify_rows(rows, RoutingMode::Unbiased, session)?;
+                for row in 0..rows.len() {
+                    logits.push(engine.verified_logits_bf16(row)?);
+                }
+            }
+            Ok(logits)
+        };
+        let mut control = start(&mut engine)?;
+        let expected = rounds(&mut engine, &mut control)?;
+        let mut failed = start(&mut engine)?;
+        {
+            // Five layers export their routes; the sixth fails after taking
+            // its epoch, so the fifth is never served.
+            let fault = engine.metal.test_fail_handoff_after(5)?;
+            let error = engine
+                .verify_rows(&[103, 104], RoutingMode::Unbiased, &mut failed)
+                .err()
+                .context("injected verification error was accepted")?;
+            ensure!(
+                fault.fired()
+                    && error
+                        .chain()
+                        .any(|cause| cause.to_string() == "injected decode handoff encoding error"),
+                "unexpected verification failure: {error:#}"
+            );
+        }
+        let mut retry = start(&mut engine)?;
+        ensure!(
+            rounds(&mut engine, &mut retry)? == expected,
+            "verification after a failed round differs from the control"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires MOESPRESSO_TEST_PACKAGE and exclusive GPU ownership"]
+    fn gguf_rejected_row_continues_like_serial_decode() -> Result<()> {
+        let package = Package::open(std::env::var("MOESPRESSO_TEST_PACKAGE")?)?;
+        let tokenizer = TextTokenizer::load(&package)?;
+        let tokens =
+            tokenizer.encode(&"The verifier reads a long passage of plain text. ".repeat(40))?;
+        let (prefix, rounds) = (253, 13);
+        ensure!(tokens.len() >= prefix + 3 * rounds);
+        let mut engine = Engine::load(&package, 512, prefix + 3 * rounds + 8)?;
+        let argmax = |logits: &[u16]| {
+            logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| {
+                    bf16::from_bits(*a.1)
+                        .to_f32()
+                        .total_cmp(&bf16::from_bits(*b.1).to_f32())
+                })
+                .map(|(index, _)| index)
+        };
+        let mut serial = engine.start_session()?;
+        engine.prefill_chunk(&tokens[..prefix], &mut serial)?;
+        let mut verified = engine.start_session()?;
+        engine.prefill_chunk(&tokens[..prefix], &mut verified)?;
+        let (mut compared, mut matched) = (0, 0);
+        // Rounds cross every position modulo the index compression ratio.
+        for round in tokens[prefix..prefix + 2 * rounds].as_chunks::<2>().0 {
+            let [first, second] = *round;
+            let wrong = (second + 1) % 248_000;
+            let expected = engine.step(first, RoutingMode::Unbiased, &mut serial)?;
+            let third = if round[0] % 2 == 0 { Some(wrong) } else { None };
+            let rows: Vec<u32> = [first, wrong].into_iter().chain(third).collect();
+            engine.verify_rows(&rows, RoutingMode::Unbiased, &mut verified)?;
+            let first_logits = engine.verified_logits_bf16(0)?;
+            engine.keep_verified_rows(1, &mut verified)?;
+            ensure!(verified.last_logits_bf16()? == first_logits);
+            let reference = engine.step(second, RoutingMode::Unbiased, &mut serial)?;
+            let continued = engine.step(second, RoutingMode::Unbiased, &mut verified)?;
+            ensure!(verified.frontier()? == serial.frontier()?);
+            for (a, b) in [
+                (&expected.logits_bf16, &first_logits),
+                (&reference.logits_bf16, &continued.logits_bf16),
+            ] {
+                compared += 1;
+                matched += usize::from(argmax(a) == argmax(b));
+            }
+        }
+        println!("rejected row argmax agreement {matched}/{compared}");
+        ensure!(
+            matched * 20 >= compared * 19,
+            "rollback diverged from serial decode: {matched}/{compared}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires MOESPRESSO_TEST_PACKAGE and exclusive GPU ownership"]
+    fn gguf_failed_decode_clears_sticky_pool_status_before_retry_and_prefill() -> Result<()> {
+        let package = Package::open(std::env::var("MOESPRESSO_TEST_PACKAGE")?)?;
+        ensure!(
+            package.gguf_model().is_some(),
+            "recovery test requires a GGUF package"
+        );
+        let mut engine = Engine::load(&package, 16, 512)?;
+        let mut failed = engine.start_session()?;
+        let fault = engine.metal.test_fail_completed_command_after(0)?;
+        let error = engine
+            .step(7, RoutingMode::Unbiased, &mut failed)
+            .err()
+            .context("injected decode completion error was accepted")?;
+        ensure!(
+            fault.fired()
+                && format!("{error:#}").contains("injected completed Metal command error"),
+            "unexpected failed decode: {error:#}"
+        );
+        drop(fault);
+        assert!(failed.frontier().is_err());
+        let set_status = |engine: &mut Engine, value: u32| -> Result<()> {
+            for layer in &mut engine.layers {
+                let pool = match layer {
+                    Layer::Gdn(block) => block.experts_mut(),
+                    Layer::Qsa(block) => block.mlp.experts_mut(),
+                };
+                pool.gguf_status()?.write_bytes(0, &value.to_le_bytes())?;
+            }
+            Ok(())
+        };
+        let check_status = |engine: &mut Engine| -> Result<()> {
+            for layer in &mut engine.layers {
+                let pool = match layer {
+                    Layer::Gdn(block) => block.experts_mut(),
+                    Layer::Qsa(block) => block.mlp.experts_mut(),
+                };
+                let mut bytes = [0; 4];
+                pool.gguf_status()?.read_bytes(0, &mut bytes)?;
+                ensure!(
+                    u32::from_le_bytes(bytes) == 0,
+                    "GGUF pool status remained sticky after completed retry"
+                );
+            }
+            Ok(())
+        };
+        set_status(&mut engine, 1)?;
+        let mut retry = engine.start_session()?;
+        let output = engine.step(7, RoutingMode::Unbiased, &mut retry)?;
+        assert_eq!(output.frontier, 1);
+        check_status(&mut engine)?;
+        set_status(&mut engine, 1)?;
+        let output = engine.prefill_chunk(&[8, 9], &mut retry)?;
+        assert_eq!(output.frontier, 3);
+        check_status(&mut engine)?;
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires MOESPRESSO_TEST_PACKAGE and exclusive GPU ownership"]
@@ -1706,6 +2270,8 @@ mod failure_recovery_tests {
                 ..SamplingOptions::default()
             },
             seed: 0,
+            speculate: false,
+            exact_speculation: false,
         };
         let prompt: Vec<_> = (0..4096).map(|i| 61 + i % 32).collect();
         let fault = engine.metal.test_fail_completed_command_after(0)?;
@@ -1783,6 +2349,8 @@ mod failure_recovery_tests {
                 ..SamplingOptions::default()
             },
             seed: 0,
+            speculate: false,
+            exact_speculation: false,
         };
         // Retain complete numerical references and warm reusable allocations,
         // even if the sampled request ends immediately at a stop token.

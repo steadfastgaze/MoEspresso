@@ -218,9 +218,9 @@ impl DeviceKvarnState {
         self.encode_append_chunk(batch, encoder, keys, values, 1)
     }
 
-    /// Append projected rows in segments separated by record seals. A seal
-    /// consumes the old ring before the row that makes that record eligible.
-    /// The encoder owns reusable normalization storage for the ordered stream.
+    /// Seal independent committed tiles before appending a bounded chunk, and
+    /// keep the scalar segmented schedule for other extents. The encoder owns
+    /// fixed reusable normalization storage for the ordered stream.
     pub fn encode_append_chunk(
         &mut self,
         batch: &mut Batch,
@@ -272,6 +272,54 @@ impl DeviceKvarnState {
         }
         let mut position = frontier;
         let mut records = old_records;
+        if let Some(source) = super::committed_seal_range(frontier, rows) {
+            ensure!(
+                source.start == SINK_TOKENS + old_records * TILE_TOKENS
+                    && source.end == SINK_TOKENS + next_records * TILE_TOKENS,
+                "KVarN committed seal range differs"
+            );
+            while records < next_records {
+                let count = (next_records - records).min(super::SEAL_BATCH_RECORDS);
+                encoder.encode_seals(
+                    batch,
+                    &self.tail_keys,
+                    &self.tail_values,
+                    &self.records,
+                    SINK_TOKENS + records * TILE_TOKENS,
+                    records * TILE_RECORD_BYTES,
+                    count,
+                    status.as_ref().context("KVarN seal status missing")?,
+                )?;
+                records += count;
+            }
+            let bindings = [
+                keys,
+                values,
+                &self.sink_keys,
+                &self.sink_values,
+                &self.tail_keys,
+                &self.tail_values,
+            ]
+            .map(|buffer| Binding { buffer, offset: 0 });
+            let args = [
+                u32::try_from(frontier)?.to_le_bytes(),
+                u32::try_from(rows)?.to_le_bytes(),
+            ]
+            .concat();
+            // SAFETY: All committed seal readers precede this write, and the
+            // explicit chunk bound is smaller than the ring capacity, so
+            // token/head/channel destinations stay distinct across wraps.
+            unsafe {
+                batch.dispatch_1d_with_inline(
+                    &kernels.append,
+                    &bindings,
+                    &[&args],
+                    rows * KV_HEADS * HEAD_DIM,
+                    256,
+                )?;
+            }
+            position = next;
+        }
         while position < next {
             let seal_before = SINK_TOKENS + EXACT_SUFFIX + (records + 1) * TILE_TOKENS - 1;
             if position == seal_before {
@@ -323,6 +371,17 @@ impl DeviceKvarnState {
         ensure!(records == next_records, "KVarN segment seal count differs");
         self.pending_frontier = Some(next);
         self.pending_seal_status = status;
+        Ok(())
+    }
+
+    /// Forget the newest rows, which the sink and ring keep until overwritten.
+    /// Any tile they sealed comes from older rows and reseals identically.
+    pub(crate) fn rewind_verified_rows(&mut self, rows: usize) -> Result<()> {
+        ensure!(
+            self.valid && self.frontier >= rows,
+            "KVarN cannot undo rows"
+        );
+        self.frontier -= rows;
         Ok(())
     }
 
@@ -520,15 +579,14 @@ mod tests {
         assert_eq!(actual.tail_values(), host.tail_values());
     }
 
-    #[test]
-    fn encoded_chunk_reuses_seal_workspace_across_layers_and_boundaries() -> Result<()> {
+    fn chunks_match_independent_host(cases: &[(usize, usize)]) -> Result<()> {
         let metal = Metal::new()?;
         let encoder = KvarnEncoder::new(&metal)?;
         let sink = data(SINK_BYTES, 3);
         let tail = data(TAIL_BYTES, 19);
-        let rows = 512;
-        let keys = data(rows * TOKEN_BYTES, 23);
-        let values = data(rows * TOKEN_BYTES, 53);
+        let max_rows = cases.iter().map(|&(_, rows)| rows).max().unwrap();
+        let keys = data(max_rows * TOKEN_BYTES, 23);
+        let values = data(max_rows * TOKEN_BYTES, 53);
         let window = |source: &[u8], start: usize, count: usize| {
             let mut result = Vec::with_capacity(count * TOKEN_BYTES);
             for head in 0..KV_HEADS {
@@ -539,55 +597,290 @@ mod tests {
             }
             result
         };
-        let mut cases = Vec::new();
-        for frontier in [0, 127, 8446, 8575] {
-            let records = vec![
-                0;
-                partition(frontier).1.saturating_sub(SINK_TOKENS) / TILE_TOKENS
-                    * TILE_RECORD_BYTES
-            ];
-            let mut host =
-                KvarnState::restore(9216, frontier, &records, &sink, &sink, &tail, &tail)?;
-            let device = DeviceKvarnState::restore(
-                &metal, 9216, frontier, &records, &sink, &sink, &tail, &tail,
-            )?;
-            let mut cursor = 0;
-            while cursor < rows {
-                let count = host.safe_chunk_tokens(rows - cursor)?;
-                host.append(
-                    &encoder,
-                    &window(&keys, cursor, count),
-                    &window(&values, cursor, count),
-                )?;
-                cursor += count;
-            }
-            cases.push((device, host));
-        }
         let k = zero_buffer(&metal, keys.len())?;
         let v = zero_buffer(&metal, values.len())?;
         k.write_bytes(0, &keys)?;
         v.write_bytes(0, &values)?;
-        let mut stream = metal.stream()?;
-        for (index, (device, _)) in cases.iter_mut().enumerate() {
-            let committed = device.frontier()?;
-            device.encode_append_chunk(stream.batch()?, &encoder, &k, &v, rows)?;
-            assert_eq!(
-                device.frontier, committed,
-                "committed frontier changed before publication"
-            );
-            assert!(device.frontier().is_err());
-            assert!(device.publish_after_wait().is_err());
-            if index == 2 {
-                // The next layer reuses normalization storage while this
-                // layer's four seals remain owned by the submitted command.
-                stream.flush()?;
+        // Four layers at a time bound fixture memory while exercising shared
+        // scratch across both unsubmitted and submitted ordered commands.
+        for wave in cases.chunks(4) {
+            let mut states = Vec::new();
+            for &(frontier, rows) in wave {
+                let records = vec![
+                    0x12;
+                    partition(frontier).1.saturating_sub(SINK_TOKENS) / TILE_TOKENS
+                        * TILE_RECORD_BYTES
+                ];
+                let mut host =
+                    KvarnState::restore(32768, frontier, &records, &sink, &sink, &tail, &tail)?;
+                let device = DeviceKvarnState::restore(
+                    &metal, 32768, frontier, &records, &sink, &sink, &tail, &tail,
+                )?;
+                let mut cursor = 0;
+                while cursor < rows {
+                    let count = host.safe_chunk_tokens(rows - cursor)?;
+                    // This path gathers logical rows and performs the butterfly
+                    // and byte packing on the CPU without GPU prepare.
+                    host.append(
+                        &encoder,
+                        &window(&keys, cursor, count),
+                        &window(&values, cursor, count),
+                    )?;
+                    cursor += count;
+                }
+                states.push((device, host, rows));
+            }
+            let mut stream = metal.stream()?;
+            for (index, (device, _, rows)) in states.iter_mut().enumerate() {
+                let committed = device.frontier()?;
+                device.encode_append_chunk(stream.batch()?, &encoder, &k, &v, *rows)?;
+                assert_eq!(
+                    device.frontier, committed,
+                    "frontier changed before publication"
+                );
+                assert!(device.frontier().is_err());
+                assert!(device.publish_after_wait().is_err());
+                if index == 1 {
+                    stream.flush()?;
+                }
+            }
+            stream.wait()?;
+            for (mut device, host, _) in states {
+                assert_eq!(device.publish_after_wait()?, host.frontier());
+                compare(&device, &host);
             }
         }
-        stream.wait()?;
-        for (mut device, host) in cases {
-            assert_eq!(device.publish_after_wait()?, host.frontier());
-            compare(&device, &host);
+        Ok(())
+    }
+
+    #[test]
+    fn encoded_chunk_reuses_seal_workspace_across_layers_and_boundaries() -> Result<()> {
+        let mut cases = vec![(0, 512), (127, 512), (8446, 512), (8575, 512)];
+        // One aligned group, all partial groups, and multiple groups with tails.
+        for seals in [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17] {
+            cases.push((8447, (seals - 1) * TILE_TOKENS + 1));
         }
+        chunks_match_independent_host(&cases)
+    }
+
+    #[test]
+    fn encoded_wide_chunks_match_host_at_committed_source_and_ring_limits() -> Result<()> {
+        chunks_match_independent_host(&[
+            (255, 8192),
+            (256, 8192),
+            (257, 8192),
+            (8447, (63 - 1) * TILE_TOKENS + 1),
+            (8447, 8192),
+            (8448, 8192),
+            (16512, 8192),
+        ])
+    }
+
+    #[test]
+    fn seal_groups_preserve_guards_and_one_fixed_workspace() -> Result<()> {
+        let metal = Metal::new()?;
+        let encoder = KvarnEncoder::new(&metal)?;
+        let tail = data(TAIL_BYTES, 19);
+        let k = zero_buffer(&metal, TAIL_BYTES)?;
+        let v = zero_buffer(&metal, TAIL_BYTES)?;
+        k.write_bytes(0, &tail)?;
+        v.write_bytes(0, &tail)?;
+        let capacity = super::super::SEAL_BATCH_RECORDS;
+        let target = zero_buffer(&metal, (capacity + 2) * TILE_RECORD_BYTES)?;
+        let reference = zero_buffer(&metal, target.byte_len())?;
+        let status = zero_buffer(&metal, 8)?;
+        let guard = vec![0xa5; target.byte_len()];
+        let before = metal.memory_stats()?.live_requested_buffer_bytes;
+        for count in [capacity, 1, 3, 2, capacity - 1, capacity] {
+            reference.write_bytes(0, &guard)?;
+            status.write_bytes(0, &[0, 0, 0, 0, 0xa5, 0xa5, 0xa5, 0xa5])?;
+            let mut original = metal.batch()?;
+            // Four-record groups are the reference dispatch; the shaders access
+            // only each group's active heads.
+            for first in (0..count).step_by(4) {
+                encoder.encode_seals(
+                    &mut original,
+                    &k,
+                    &v,
+                    &reference,
+                    SINK_TOKENS + first * TILE_TOKENS,
+                    (1 + first) * TILE_RECORD_BYTES,
+                    (count - first).min(4),
+                    &status,
+                )?;
+            }
+            original.submit().wait()?;
+            let mut expected = vec![0; reference.byte_len()];
+            reference.read_bytes(0, &mut expected)?;
+            let mut expected_flag = [0; 8];
+            status.read_bytes(0, &mut expected_flag)?;
+            assert_eq!(expected_flag, [0, 0, 0, 0, 0xa5, 0xa5, 0xa5, 0xa5]);
+            target.write_bytes(0, &guard)?;
+            status.write_bytes(0, &[0, 0, 0, 0, 0xa5, 0xa5, 0xa5, 0xa5])?;
+            let mut batch = metal.batch()?;
+            encoder.encode_seals(
+                &mut batch,
+                &k,
+                &v,
+                &target,
+                SINK_TOKENS,
+                TILE_RECORD_BYTES,
+                count,
+                &status,
+            )?;
+            assert!(target.read_bytes(0, &mut [0]).is_err());
+            assert_eq!(
+                metal.memory_stats()?.live_requested_buffer_bytes - before,
+                super::super::DEVICE_SEAL_WORKSPACE_BYTES as u64
+            );
+            batch.submit().wait()?;
+            let mut bytes = vec![0; target.byte_len()];
+            target.read_bytes(0, &mut bytes)?;
+            assert_eq!(bytes, expected);
+            assert_eq!(&bytes[..TILE_RECORD_BYTES], &guard[..TILE_RECORD_BYTES]);
+            assert_eq!(
+                &bytes[(count + 1) * TILE_RECORD_BYTES..],
+                &guard[(count + 1) * TILE_RECORD_BYTES..]
+            );
+            assert_ne!(
+                &bytes[TILE_RECORD_BYTES..(count + 1) * TILE_RECORD_BYTES],
+                &guard[TILE_RECORD_BYTES..(count + 1) * TILE_RECORD_BYTES]
+            );
+            let mut flag = [0; 8];
+            status.read_bytes(0, &mut flag)?;
+            assert_eq!(flag, [0, 0, 0, 0, 0xa5, 0xa5, 0xa5, 0xa5]);
+        }
+        let mut rejected = metal.batch()?;
+        for count in [0, capacity + 1] {
+            assert!(
+                encoder
+                    .encode_seals(
+                        &mut rejected,
+                        &k,
+                        &v,
+                        &target,
+                        SINK_TOKENS,
+                        TILE_RECORD_BYTES,
+                        count,
+                        &status,
+                    )
+                    .is_err()
+            );
+        }
+        drop(rejected);
+        // Cancellation retains the allocation and releases reservations without
+        // publishing or writing the target, and reuse allocates no scalar scratch.
+        target.write_bytes(0, &guard)?;
+        let mut canceled = metal.batch()?;
+        encoder.encode_seal(
+            &mut canceled,
+            &k,
+            &v,
+            &target,
+            SINK_TOKENS,
+            TILE_RECORD_BYTES,
+            &status,
+        )?;
+        drop(canceled);
+        let mut bytes = vec![0; target.byte_len()];
+        target.read_bytes(0, &mut bytes)?;
+        assert_eq!(bytes, guard);
+        assert_eq!(
+            metal.memory_stats()?.live_requested_buffer_bytes - before,
+            super::super::DEVICE_SEAL_WORKSPACE_BYTES as u64
+        );
+        let mut batch = metal.batch()?;
+        encoder.encode_seal(
+            &mut batch,
+            &k,
+            &v,
+            &target,
+            SINK_TOKENS,
+            TILE_RECORD_BYTES,
+            &status,
+        )?;
+        let flight = batch.submit();
+        drop(encoder);
+        assert_eq!(
+            metal.memory_stats()?.live_requested_buffer_bytes - before,
+            super::super::DEVICE_SEAL_WORKSPACE_BYTES as u64
+        );
+        flight.wait()?;
+        assert_eq!(metal.memory_stats()?.live_requested_buffer_bytes, before);
+        Ok(())
+    }
+
+    #[test]
+    fn later_seal_records_reject_bad_metadata_and_partial_reuse_recovers() -> Result<()> {
+        let metal = Metal::new()?;
+        let encoder = KvarnEncoder::new(&metal)?;
+        let sink = data(SINK_BYTES, 3);
+        let tail = data(TAIL_BYTES, 19);
+        let input = zero_buffer(&metal, 2049 * TOKEN_BYTES)?;
+        input.write_bytes(0, &data(2049 * TOKEN_BYTES, 71))?;
+        for (count, bad) in [
+            (4, bf16::from_f32(1e10).to_bits()),
+            (4, 0x7f7fu16),
+            (5, 0x7fc0u16),
+            (7, 0x7fc0u16),
+            (8, 0x7fc0u16),
+            (9, 0x7fc0u16),
+            (15, 0x7fc0u16),
+            (16, 0x7fc0u16),
+            (17, 0x7fc0u16),
+        ] {
+            let mut state =
+                DeviceKvarnState::restore(&metal, 16384, 8447, &[], &sink, &sink, &tail, &tail)?;
+            // Poison only head1 of the final record, which lands in the next
+            // group when the count crosses a batch boundary, and keep earlier
+            // records finite.
+            let offset = (TAIL_CAPACITY + (count - 1) * TILE_TOKENS) * HEAD_DIM * 2;
+            state
+                .tail_keys
+                .write_bytes(offset, &bad.to_le_bytes().repeat(TILE_TOKENS * HEAD_DIM))?;
+            let mut batch = metal.batch()?;
+            state.encode_append_chunk(
+                &mut batch,
+                &encoder,
+                &input,
+                &input,
+                (count - 1) * TILE_TOKENS + 1,
+            )?;
+            assert!(state.publish_after_wait().is_err());
+            batch.submit().wait()?;
+            assert!(state.publish_after_wait().is_err());
+            assert_eq!(state.frontier, 8447);
+            assert!(state.frontier().is_err());
+            // The next one-record operation reuses only the first scratch slot.
+            let mut clean =
+                DeviceKvarnState::restore(&metal, 16384, 8447, &[], &sink, &sink, &tail, &tail)?;
+            let mut batch = metal.batch()?;
+            clean.encode_append_chunk(&mut batch, &encoder, &input, &input, 1)?;
+            batch.submit().wait()?;
+            assert_eq!(clean.publish_after_wait()?, 8448);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_chunk_rejects_before_mutating_cache() -> Result<()> {
+        let metal = Metal::new()?;
+        let encoder = KvarnEncoder::new(&metal)?;
+        let sink = data(SINK_BYTES, 3);
+        let tail = data(TAIL_BYTES, 19);
+        let mut state =
+            DeviceKvarnState::restore(&metal, 16384, 255, &[], &sink, &sink, &tail, &tail)?;
+        let input = zero_buffer(&metal, 8193 * TOKEN_BYTES)?;
+        let mut batch = metal.batch()?;
+        assert!(
+            state
+                .encode_append_chunk(&mut batch, &encoder, &input, &input, 8193)
+                .is_err()
+        );
+        assert_eq!(state.frontier()?, 255);
+        assert!(state.pending_frontier.is_none());
+        let expected = KvarnState::restore(16384, 255, &[], &sink, &sink, &tail, &tail)?;
+        compare(&state, &expected);
         Ok(())
     }
 

@@ -1,6 +1,8 @@
 use super::*;
 use crate::package::ProjectionLayout;
+use std::fs::File;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -30,15 +32,18 @@ impl Fixture {
         .unwrap();
         let file = File::open(&path).unwrap();
         let layer = ExpertLayer {
-            file_identity: crate::package::file_identity(&file.metadata().unwrap()),
-            file: Arc::new(file),
-            path,
+            source: ExpertSource::Bundle {
+                identity: crate::package::file_identity(&file.metadata().unwrap()),
+                file: Arc::new(file),
+                path,
+                data_start: 0,
+            },
             layer: 0,
             num_experts: experts,
             row_bytes: 16,
-            data_start: 0,
             projections: std::array::from_fn(|_| ProjectionLayout {
                 codec: "iq2_k".into(),
+                ggml_codec: None,
                 out_features: 1,
                 logical_in_features: 256,
                 stored_in_features: 256,
@@ -52,7 +57,7 @@ impl Fixture {
     fn truncate(&self, bytes: u64) {
         std::fs::OpenOptions::new()
             .write(true)
-            .open(&self.layer.path)
+            .open(self.root.join("rows"))
             .unwrap()
             .set_len(bytes)
             .unwrap();
@@ -306,7 +311,7 @@ fn future_eof_is_delivered_at_its_row_and_healthy_worker_retries() {
     assert!(workspace.0.borrow().reader.as_ref().unwrap().available());
     let after = pointers(&workspace);
     assert!(after.into_iter().all(|ptr| initial.contains(&ptr)));
-    std::fs::write(&fixture.layer.path, (0..64).collect::<Vec<u8>>()).unwrap();
+    std::fs::write(fixture.root.join("rows"), (0..64).collect::<Vec<u8>>()).unwrap();
     check_rows(&workspace, &fixture.layer, &[0, 1, 2, 3]);
 }
 
@@ -520,4 +525,59 @@ fn invalid_cursor_order_and_owner_conflict_fail_closed() {
     assert!(rows.next(2).is_err());
     drop(rows);
     check_rows(&workspace, &fixture.layer, &[0, 2]);
+}
+
+#[test]
+fn split_row_reads_use_every_worker_and_return_all_staging() {
+    let fixture = Fixture::new();
+    let workspace = ExpertRowWorkspace::with_prefill_reader_for_test(32, true).unwrap();
+    let initial = pointers(&workspace);
+    for expert in [3, 0, 2] {
+        assert_eq!(
+            &*workspace.read_row(&fixture.layer, expert).unwrap(),
+            fixture.layer.read_row(expert as usize).unwrap()
+        );
+    }
+    assert_eq!(pointers(&workspace), initial);
+    let storage = workspace.0.borrow();
+    let reader = storage.reader.as_ref().unwrap();
+    let ranges = 3 * PREFILL_READ_WORKERS as u64;
+    assert_eq!((reader.submitted, reader.returned), (ranges, ranges));
+    assert!(reader.pending.is_empty());
+}
+
+#[test]
+fn split_read_errors_drain_every_range_and_keep_the_reader() {
+    let fixture = Fixture::new();
+    // Row 3 spans bytes 48..64: first the worker ranges fail, then every range.
+    for length in [56, 40] {
+        fixture.truncate(length);
+        let workspace = ExpertRowWorkspace::with_prefill_reader_for_test(32, true).unwrap();
+        let initial = pointers(&workspace);
+        assert!(workspace.read_row(&fixture.layer, 3).is_err());
+        assert_eq!(pointers(&workspace), initial);
+        {
+            let storage = workspace.0.borrow();
+            let reader = storage.reader.as_ref().unwrap();
+            assert!(reader.available() && reader.pending.is_empty());
+            assert_eq!(reader.submitted, reader.returned);
+        }
+        assert_eq!(
+            &*workspace.read_row(&fixture.layer, 1).unwrap(),
+            fixture.layer.read_row(1).unwrap()
+        );
+    }
+}
+
+#[test]
+fn a_lost_worker_fails_its_split_read_then_rows_read_serially() {
+    let fixture = Fixture::new();
+    let workspace = ExpertRowWorkspace::with_prefill_reader_for_test(32, true).unwrap();
+    workspace.0.borrow_mut().reader.as_mut().unwrap().next_fault = Some(TestFault::Disconnect);
+    assert!(workspace.read_row(&fixture.layer, 2).is_err());
+    assert!(!workspace.0.borrow().reader.as_ref().unwrap().available());
+    assert_eq!(
+        &*workspace.read_row(&fixture.layer, 2).unwrap(),
+        fixture.layer.read_row(2).unwrap()
+    );
 }

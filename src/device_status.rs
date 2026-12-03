@@ -1,24 +1,44 @@
 //! Compact validation for device-owned execution intermediates.
 
-use anyhow::{Result, ensure};
+use std::cell::Cell;
+
+use anyhow::{Context, Result, ensure};
 
 use crate::metal::{Batch, Binding, Buffer, Metal, Pipeline};
 
 /// Sticky request status. Reset only at a quiescent request boundary and inspect
 /// only after every command that writes it has completed.
 pub(crate) struct DeviceStatus {
+    // Verification checks its final logits, which nonfinite values reach, and
+    // full residency has no route demand to protect from invalid IDs.
+    verifier: Cell<bool>,
     status: Buffer,
     bf16: Pipeline,
     f32: Pipeline,
+    bf16_pair: Pipeline,
+}
+
+fn paired_grid(first: usize, second: usize) -> Result<(u32, usize)> {
+    ensure!(first > 0 && second > 0, "finite-check buffer is empty");
+    let count = first
+        .checked_add(second)
+        .context("paired finite-check extent overflow")?;
+    ensure!(
+        u32::try_from(count).is_ok(),
+        "finite-check grid exceeds uint indexing"
+    );
+    Ok((u32::try_from(first)?, count))
 }
 
 impl DeviceStatus {
     pub(crate) fn new(metal: &Metal) -> Result<Self> {
         let source = include_str!("../kernels/metal/device_status.metal");
         let status = Self {
+            verifier: Cell::new(false),
             status: metal.shared_buffer(4)?,
             bf16: metal.compile_msl_strict(source, "check_finite_bf16")?,
             f32: metal.compile_msl_strict(source, "check_finite_f32")?,
+            bf16_pair: metal.compile_msl_strict(source, "check_finite_bf16_pair")?,
         };
         status.reset()?;
         Ok(status)
@@ -33,7 +53,19 @@ impl DeviceStatus {
         &self.status
     }
 
+    /// Skip checks on intermediate rows until the caller clears the flag.
+    pub(crate) fn set_verifier(&self, verifier: bool) {
+        self.verifier.set(verifier);
+    }
+
+    pub(crate) fn verifier(&self) -> bool {
+        self.verifier.get()
+    }
+
     pub(crate) fn encode_bf16(&self, batch: &mut Batch, buffer: &Buffer) -> Result<()> {
+        if self.verifier.get() {
+            return Ok(());
+        }
         ensure!(
             buffer.byte_len().is_multiple_of(2),
             "finite-check buffer has a partial element"
@@ -47,15 +79,79 @@ impl DeviceStatus {
         buffer: &Buffer,
         count: usize,
     ) -> Result<()> {
+        if self.verifier.get() {
+            return Ok(());
+        }
         self.encode(batch, buffer, count, 2, &self.bf16)
     }
 
     pub(crate) fn encode_f32(&self, batch: &mut Batch, buffer: &Buffer) -> Result<()> {
+        if self.verifier.get() {
+            return Ok(());
+        }
         ensure!(
             buffer.byte_len().is_multiple_of(4),
             "finite-check buffer has a partial element"
         );
-        self.encode(batch, buffer, buffer.byte_len() / 4, 4, &self.f32)
+        self.encode_f32_count(batch, buffer, buffer.byte_len() / 4)
+    }
+
+    pub(crate) fn encode_f32_count(
+        &self,
+        batch: &mut Batch,
+        buffer: &Buffer,
+        count: usize,
+    ) -> Result<()> {
+        if self.verifier.get() {
+            return Ok(());
+        }
+        self.encode(batch, buffer, count, 4, &self.f32)
+    }
+
+    pub(crate) fn encode_bf16_pair(
+        &self,
+        batch: &mut Batch,
+        first: &Buffer,
+        first_count: usize,
+        second: &Buffer,
+        second_count: usize,
+    ) -> Result<()> {
+        if self.verifier.get() {
+            return Ok(());
+        }
+        self.encode_pair(batch, first, first_count, second, second_count)
+    }
+
+    fn encode_pair(
+        &self,
+        batch: &mut Batch,
+        first: &Buffer,
+        first_count: usize,
+        second: &Buffer,
+        second_count: usize,
+    ) -> Result<()> {
+        for (buffer, count) in [(first, first_count), (second, second_count)] {
+            ensure!(
+                count <= buffer.byte_len() / 2,
+                "finite-check extent exceeds buffer"
+            );
+        }
+        let (first_count, count) = paired_grid(first_count, second_count)?;
+        let split = first_count.to_le_bytes();
+        // SAFETY: Both active spans and their combined uint grid are checked.
+        // Each thread reads one element and may only OR the shared status bit,
+        // and the batch retains both inputs and status through cancellation or
+        // completion.
+        unsafe {
+            batch.dispatch_1d_with_inline(
+                &self.bf16_pair,
+                &[first, second, &self.status].map(|buffer| Binding { buffer, offset: 0 }),
+                &[&split],
+                count,
+                128,
+            )?;
+        }
+        Ok(())
     }
 
     fn encode(
@@ -104,6 +200,9 @@ impl DeviceStatus {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod paired_tests;
 
 #[cfg(test)]
 mod tests {
@@ -178,6 +277,32 @@ mod tests {
         );
         status.encode_bf16_count(stream.batch()?, &values, 2)?;
         stream.wait()?;
+        assert!(status.check().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn f32_active_extent_ignores_unused_capacity_and_flags_active_nan() -> Result<()> {
+        let metal = Metal::new()?;
+        let status = DeviceStatus::new(&metal)?;
+        let values = metal.shared_buffer(12)?;
+        values.write_bytes(
+            0,
+            &[0.0f32, -0.0, f32::NAN]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )?;
+        let mut batch = metal.batch()?;
+        status.encode_f32_count(&mut batch, &values, 2)?;
+        assert!(status.check().is_err());
+        assert!(values.read_bytes(0, &mut []).is_err());
+        batch.submit().wait()?;
+        status.check()?;
+        let mut batch = metal.batch()?;
+        assert!(status.encode_f32_count(&mut batch, &values, 4).is_err());
+        status.encode_f32_count(&mut batch, &values, 3)?;
+        batch.submit().wait()?;
         assert!(status.check().is_err());
         Ok(())
     }

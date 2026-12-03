@@ -10,7 +10,7 @@ mod gpu {
     use half::bf16;
 
     use crate::device_status::DeviceStatus;
-    use crate::experts::BoundedExperts;
+    use crate::experts::{BoundedExperts, SharedExpert};
     use crate::kquant::{DenseMatvec, DeviceMatrix, OutputPrecision};
     use crate::metal::{Batch, Binding, Buffer, Metal, Pipeline, Stream};
     use crate::package::{Package, WeightFormat};
@@ -45,6 +45,21 @@ mod gpu {
             matrix.check(WeightFormat::Q6K, [rows, HIDDEN])?;
         }
         Ok(matrices)
+    }
+
+    /// GGUF Q8_0 gate, up and down matrices, which the routed decode
+    /// dispatches can run with the arithmetic of their dense projections.
+    fn joined_shared_matrices(projections: [&DenseMatvec; 3]) -> Option<[DeviceMatrix; 3]> {
+        let format = WeightFormat::Gguf {
+            codec: crate::ggml::Codec::Q8_0,
+            semantics: crate::package::gguf::qwen::Semantics::Plain,
+        };
+        let matrices = projections.map(DenseMatvec::shared_matrix);
+        matrices
+            .iter()
+            .zip([[SHARED, HIDDEN], [SHARED, HIDDEN], [HIDDEN, SHARED]])
+            .all(|(matrix, shape)| matrix.check(format, shape).is_ok())
+            .then_some(matrices)
     }
 
     // The projections have Q6_K shapes [640,2560], [640,2560], [1,2560].
@@ -111,7 +126,7 @@ mod gpu {
     ) -> Result<DenseMatvec> {
         let direct = package.direct_weight(&path)?;
         ensure!(
-            direct.format == format && direct.shape == shape,
+            direct.format.is_dense_storage(format) && direct.shape == shape,
             "{path} differs from released Qwen MLP format or shape"
         );
         DenseMatvec::new(metal, &direct)
@@ -128,9 +143,12 @@ mod gpu {
     impl RouterScratch {
         fn new(metal: &Metal) -> Result<Self> {
             let geometry = RoutingGeometry::new(1)?;
+            let logits = metal.shared_buffer(geometry.logits_bytes())?;
+            let map = metal.shared_buffer(EXPERTS * 4)?;
+            map.write_bytes(0, &(EXPERTS as u32).to_le_bytes().repeat(EXPERTS))?;
             Ok(Self {
-                logits: metal.shared_buffer(geometry.logits_bytes())?,
-                map: metal.shared_buffer(EXPERTS * 4)?,
+                logits,
+                map,
                 ids: metal.shared_buffer(geometry.ids_bytes())?,
                 scores: metal.shared_buffer(geometry.scores_bytes())?,
                 changed: metal.shared_buffer(geometry.changed_bytes())?,
@@ -175,7 +193,7 @@ mod gpu {
         selector: &CachePriorRouter,
         batch: &mut Batch,
         hidden: &Buffer,
-        residency: &[u32; EXPERTS],
+        residency: Option<&[u32; EXPERTS]>,
         mode: RoutingMode,
         scratch: &RouterScratch,
     ) -> Result<EncodedRouter> {
@@ -183,17 +201,27 @@ mod gpu {
             hidden.byte_len() == HIDDEN * 2,
             "MLP router hidden buffer width differs"
         );
-        validate_slot_maps([residency, residency, residency])?;
         let geometry = RoutingGeometry::new(1)?;
         let logits = scratch.logits.clone();
         let map = &scratch.map;
-        map.write_bytes(
-            0,
-            &residency
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<_>>(),
-        )?;
+        if let Some(residency) = residency {
+            validate_slot_maps([residency, residency, residency])?;
+            map.write_bytes(
+                0,
+                &residency
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )?;
+        } else {
+            ensure!(
+                mode == RoutingMode::Unbiased,
+                "routing hints require a published snapshot"
+            );
+            // Preserve the scratch reservation check without rewriting hints
+            // that the unbiased selector does not read.
+            map.check_host_access(0, EXPERTS * 4)?;
+        }
         let ids = scratch.ids.clone();
         let scores = scratch.scores.clone();
         let changed = scratch.changed.clone();
@@ -238,7 +266,13 @@ mod gpu {
         let mut batch = metal.batch()?;
         let scratch = RouterScratch::new(metal)?;
         let encoded = encode_router(
-            projection, selector, &mut batch, hidden, residency, mode, &scratch,
+            projection,
+            selector,
+            &mut batch,
+            hidden,
+            Some(residency),
+            mode,
+            &scratch,
         )?;
         batch
             .submit()
@@ -295,8 +329,8 @@ mod gpu {
         shared_up_proj: DenseMatvec,
         shared_down_proj: DenseMatvec,
         shared_gate: DenseMatvec,
-        shared_front: Pipeline,
-        shared_front_matrices: [DeviceMatrix; 3],
+        shared_front: Option<(Pipeline, [DeviceMatrix; 3])>,
+        joined_shared: Option<[DeviceMatrix; 3]>,
         activate: Pipeline,
         finish: Pipeline,
         scratch: SharedScratch,
@@ -401,8 +435,14 @@ mod gpu {
                 WeightFormat::Q6K,
                 [1, HIDDEN],
             )?;
-            let shared_front_matrices =
-                shared_front_matrices([&shared_gate_proj, &shared_up_proj, &shared_gate])?;
+            let (shared_front, joined_shared) = if package.gguf_model().is_some() {
+                let shared = [&shared_gate_proj, &shared_up_proj, &shared_down_proj];
+                (None, joined_shared_matrices(shared))
+            } else {
+                let front = [&shared_gate_proj, &shared_up_proj, &shared_gate];
+                let front = (shared_front_pipeline(metal)?, shared_front_matrices(front)?);
+                (Some(front), None)
+            };
             ensure!(
                 expert_layer.num_experts == EXPERTS,
                 "Qwen MLP requires 512 source experts"
@@ -440,8 +480,8 @@ mod gpu {
                 shared_up_proj,
                 shared_down_proj,
                 shared_gate,
-                shared_front: shared_front_pipeline(metal)?,
-                shared_front_matrices,
+                shared_front,
+                joined_shared,
                 activate,
                 finish,
                 scratch,
@@ -481,8 +521,7 @@ mod gpu {
             #[cfg(test)]
             self.metal.test_handoff_encoding_checkpoint()?;
             let encoded = self.encode_router_device(stream.batch()?, hidden, &residency, mode)?;
-            status.encode_bf16(stream.batch()?, hidden)?;
-            status.encode_bf16(stream.batch()?, &encoded.logits)?;
+            status.encode_bf16_pair(stream.batch()?, hidden, HIDDEN, &encoded.logits, EXPERTS)?;
             let handoff = self.handoff.as_ref().expect("checked bounded handoff");
             handoff.encode_export(
                 stream.batch()?,
@@ -534,21 +573,59 @@ mod gpu {
             mode: RoutingMode,
             status: &DeviceStatus,
         ) -> Result<DeviceMlpOutput> {
-            let residency = self.experts.residency_map()?;
-            let encoded = self.encode_router_device(stream.batch()?, hidden, &residency, mode)?;
-            status.encode_bf16(stream.batch()?, hidden)?;
-            status.encode_bf16(stream.batch()?, &encoded.logits)?;
-            if self.experts.capacity() == EXPERTS {
-                let routed = self.experts.encode_full_resident_device(
+            let encoded = if self.experts.is_full_identity_resident() {
+                encode_router(
+                    &self.router_projection,
+                    &self.selector,
                     stream.batch()?,
+                    hidden,
+                    None,
+                    RoutingMode::Unbiased,
+                    &self.router_scratch,
+                )?
+            } else {
+                let residency = self.experts.residency_map()?;
+                self.encode_router_device(stream.batch()?, hidden, &residency, mode)?
+            };
+            status.encode_bf16_pair(stream.batch()?, hidden, HIDDEN, &encoded.logits, EXPERTS)?;
+            if self.experts.capacity() == EXPERTS {
+                let batch = stream.batch()?;
+                let shared = match &self.joined_shared {
+                    Some(matrices) => {
+                        // SAFETY: The scalar gate reads one complete BF16
+                        // row, and the routed reduction reads its logit later
+                        // in this ordered batch.
+                        unsafe {
+                            self.shared_gate.encode(
+                                batch,
+                                hidden,
+                                &self.scratch.scalar_logit,
+                                OutputPrecision::Bf16,
+                            )?;
+                        }
+                        Some(SharedExpert {
+                            weights: matrices.each_ref().map(DeviceMatrix::binding),
+                            activation: &self.scratch.activation,
+                            down: &self.scratch.down,
+                            logit: &self.scratch.scalar_logit,
+                            output: &self.scratch.final_output,
+                        })
+                    }
+                    None => None,
+                };
+                let routed = self.experts.encode_full_resident_device(
+                    batch,
                     hidden,
                     &encoded.ids,
                     &encoded.scores,
                     &encoded.changed,
                     status.flag_buffer(),
+                    shared.as_ref(),
                 )?;
-                self.encode_shared_device(stream.batch()?, hidden, &routed)?;
-                status.encode_bf16(stream.batch()?, &self.scratch.final_output)?;
+                if shared.is_none() {
+                    self.encode_shared_device(batch, hidden, &routed)?;
+                }
+                status.encode_bf16(batch, &self.scratch.final_output)?;
                 return Ok(DeviceMlpOutput {
                     output: self.scratch.final_output.clone(),
                     changed_routes: 0,
@@ -613,17 +690,27 @@ mod gpu {
             // SAFETY: Every projection reads one complete BF16 device row.
             // The ordered batch retains scratch and input through completion.
             unsafe {
-                encode_stacked_shared_front(
-                    batch,
-                    &self.shared_front,
-                    &self.shared_front_matrices,
-                    hidden,
-                    [
-                        &self.scratch.gate,
-                        &self.scratch.up,
-                        &self.scratch.scalar_logit,
-                    ],
-                )?;
+                if let Some((pipeline, matrices)) = &self.shared_front {
+                    encode_stacked_shared_front(
+                        batch,
+                        pipeline,
+                        matrices,
+                        hidden,
+                        [
+                            &self.scratch.gate,
+                            &self.scratch.up,
+                            &self.scratch.scalar_logit,
+                        ],
+                    )?;
+                } else {
+                    for (matrix, output) in [
+                        (&self.shared_gate_proj, &self.scratch.gate),
+                        (&self.shared_up_proj, &self.scratch.up),
+                        (&self.shared_gate, &self.scratch.scalar_logit),
+                    ] {
+                        matrix.encode(batch, hidden, output, OutputPrecision::Bf16)?;
+                    }
+                }
                 batch.dispatch_1d(
                     &self.activate,
                     &[
@@ -702,7 +789,7 @@ mod gpu {
                 &self.selector,
                 batch,
                 hidden,
-                residency,
+                Some(residency),
                 mode,
                 &self.router_scratch,
             )
@@ -710,6 +797,48 @@ mod gpu {
 
         pub(crate) fn experts_mut(&mut self) -> &mut BoundedExperts {
             &mut self.experts
+        }
+
+        /// The pool, and its route handoff when it serves verified rounds.
+        pub(crate) fn verify_parts(
+            &mut self,
+        ) -> (
+            &mut BoundedExperts,
+            Option<&mut crate::decode_handoff::DecodeHandoff>,
+        ) {
+            let handoff = self
+                .handoff
+                .as_mut()
+                .filter(|handoff| handoff.serves_verification());
+            (&mut self.experts, handoff)
+        }
+
+        /// Let verified rounds on a bounded pool use the decode handoff.
+        pub(crate) fn prepare_verify_handoff(&mut self) -> Result<()> {
+            match &mut self.handoff {
+                Some(handoff) => handoff.prepare_verify(&self.metal),
+                None => Ok(()),
+            }
+        }
+
+        /// Load the expert union of an exported verified round and release
+        /// its gated tail. A pool without a pending round has nothing to do.
+        pub(crate) fn service_verify_demand(&mut self) -> Result<()> {
+            let Some(handoff) = self.handoff.as_mut() else {
+                return Ok(());
+            };
+            let Some(ids) = handoff.read_verify()? else {
+                return Ok(());
+            };
+            let active = ids.into_iter().collect();
+            // SAFETY: The single inference owner started this round quiescent,
+            // this layer is enqueued once, and every pool and slot map reader
+            // waits on the same unopened publication point.
+            let slots = unsafe {
+                self.experts
+                    .publish_gated_union(&active, &handoff.pending()?.publication)?
+            };
+            handoff.publish_verify(&slots)
         }
 
         /// Preload a declared resident set before a request. Selection still
@@ -842,6 +971,9 @@ mod gpu {
     }
 
     #[cfg(test)]
+    mod resident_router_tests;
+
+    #[cfg(test)]
     mod routing_tests {
         use super::*;
         use crate::package::DirectWeight;
@@ -932,6 +1064,7 @@ mod gpu {
                 WeightFormat::Bf16 => value.to_le_bytes().repeat(out * input),
                 WeightFormat::Q6K => vec![0; out * (input / 256) * 210],
                 WeightFormat::Q8_0 => vec![0; out * (input / 32) * 34],
+                WeightFormat::Gguf { .. } => unreachable!(),
             };
             DenseMatvec::new(
                 metal,
@@ -973,8 +1106,8 @@ mod gpu {
                 shared_up_proj,
                 shared_down_proj: dense(&metal, WeightFormat::Q8_0, HIDDEN, SHARED, 0)?,
                 shared_gate,
-                shared_front: shared_front_pipeline(&metal)?,
-                shared_front_matrices,
+                shared_front: Some((shared_front_pipeline(&metal)?, shared_front_matrices)),
+                joined_shared: None,
                 activate: metal.compile_msl(SOURCE, "qwen4_shared_activate")?,
                 finish: metal.compile_msl(SOURCE, "qwen4_shared_finish")?,
                 scratch: SharedScratch {

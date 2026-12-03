@@ -1,5 +1,6 @@
 // Qwen QSA index compression follows the MLX reference's FP32 mean and
-// zero-centered norm, with BF16 boundaries before normalization and RoPE.
+// native zero-centered norm, with BF16 boundaries before normalization and
+// RoPE, while GGUF variants multiply raw FP32 gamma values directly.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -9,9 +10,18 @@ inline ushort qi_round(float v) {
     return ushort((bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u);
 }
 
+
+#ifdef QSA_GGUF_NORMS
+typedef float qin_norm_t;
+inline float qin_norm_scale(float weight) { return weight; }
+#else
+typedef ushort qin_norm_t;
+inline float qin_norm_scale(ushort weight) { return 1.0f + qi_float(weight); }
+#endif
+
 kernel void qsa_index_compress(
     device const ushort* raw [[buffer(0)]],
-    device const ushort* weight [[buffer(1)]],
+    device const qin_norm_t* weight [[buffer(1)]],
     device const ushort* cosine [[buffer(2)]],
     device const ushort* sine [[buffer(3)]],
     device ushort* output [[buffer(4)]],
@@ -29,7 +39,7 @@ kernel void qsa_index_compress(
     threadgroup ushort normalized[128];
     for (uint i = 0; i < 4; ++i) {
         uint d = tid * 4 + i;
-        normalized[d] = qi_round(values[i] * inv * (1.0f + qi_float(weight[d])));
+        normalized[d] = qi_round(values[i] * inv * qin_norm_scale(weight[d]));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = 0; i < 4; ++i) {

@@ -43,27 +43,35 @@ kernel void prepare_resident_routes(
     device atomic_uint* status [[buffer(6)]],
     uint index [[thread_position_in_grid]]) {
     if (index != 0u) return;
-    uint permutation[10];
+    // A stable rank keeps every array index constant, so the routes stay in
+    // registers.
+    uint id[10];
+    ushort score[10];
     bool valid = changed[0] == 0u;
+#pragma unroll
     for (uint i = 0; i < 10u; ++i) {
-        permutation[i] = i;
-        valid = valid && ids[i] < 512u && isfinite(bf16_bits_to_float(scores[i]));
-        for (uint j = 0; j < i; ++j) valid = valid && ids[i] != ids[j];
+        id[i] = ids[i];
+        score[i] = scores[i];
+        valid = valid && id[i] < 512u && isfinite(bf16_bits_to_float(score[i]));
     }
-    for (uint i = 1; i < 10u; ++i) {
-        const uint value = permutation[i];
-        uint j = i;
-        while (j > 0u && ids[permutation[j - 1u]] > ids[value]) {
-            permutation[j] = permutation[j - 1u];
-            --j;
+#pragma unroll
+    for (uint i = 0; i < 10u; ++i) {
+        uint rank = 0u;
+#pragma unroll
+        for (uint j = 0; j < 10u; ++j) {
+            rank += uint(id[j] < id[i] || (j < i && id[j] == id[i]));
+            if (j < i) valid = valid && id[i] != id[j];
         }
-        permutation[j] = value;
+        order[rank] = i;
+        slots[rank] = id[i];
+        ordered_scores[rank] = score[i];
     }
-    if (!valid) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
-    for (uint i = 0; i < 10u; ++i) {
-        order[i] = permutation[i];
-        slots[i] = valid ? ids[permutation[i]] : 0u;
-        ordered_scores[i] = valid ? scores[permutation[i]] : 0u;
+    if (!valid) {
+        atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+        for (uint i = 0; i < 10u; ++i) {
+            slots[i] = 0u;
+            ordered_scores[i] = 0u;
+        }
     }
 }
 

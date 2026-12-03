@@ -1,5 +1,14 @@
 //! Read a committed KVarN snapshot alongside an exact, uncommitted prefill chunk.
 
+/// Indexed matrix rows before an optional final decode-arithmetic tail.
+pub(crate) fn reconstructed_prefix_rows(rows: usize) -> usize {
+    let tail = rows % 64;
+    rows - if (1..=8).contains(&tail) { tail } else { 0 }
+}
+
+#[cfg(test)]
+mod prefix_tests;
+
 #[cfg(target_os = "macos")]
 mod gpu {
     use crate::kvarn::{DeviceKvarnState, KvarnState, SINK_TOKENS};
@@ -29,8 +38,7 @@ mod gpu {
         keys: usize,
         values: usize,
     ) -> bool {
-        let tail = rows % 64;
-        let indexed_rows = rows - if (1..=8).contains(&tail) { tail } else { 0 };
+        let indexed_rows = super::reconstructed_prefix_rows(rows);
         reconstruction_fits(frontier, rows, keys, values)
             && indexed_rows
                 .checked_mul(2051)
@@ -292,7 +300,8 @@ mod gpu {
         ) -> Result<()> {
             ensure!(
                 (1..=crate::prefill_capacity::MAX_ROWS).contains(&tokens),
-                "pending KVarN chunk must contain 1 through 4096 tokens"
+                "pending KVarN chunk must contain 1 through {} tokens",
+                crate::prefill_capacity::MAX_ROWS
             );
             ensure!(
                 frontier.checked_add(tokens).is_some_and(|n| n <= context),
@@ -365,6 +374,46 @@ mod gpu {
                     && effective_valid.byte_len() >= rows * SELECTED
                     && safe_counts.byte_len() >= rows * 4,
                 "pending KVarN device tile geometry differs"
+            );
+            self.encode_reconstructed_selection_guard(
+                batch,
+                selection,
+                tile_offset,
+                rows,
+                effective_valid,
+                safe_counts,
+            )
+        }
+
+        /// Guard logical selectors without requiring query-major K/V storage,
+        /// leaving the caller to order the reconstructed consumer before
+        /// scratch reuse.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn encode_reconstructed_selection_guard(
+            &self,
+            batch: &mut Batch,
+            selection: &DeviceQsaChunkSelection,
+            tile_offset: usize,
+            rows: usize,
+            effective_valid: &Buffer,
+            safe_counts: &Buffer,
+        ) -> Result<Buffer> {
+            ensure!(
+                rows > 0
+                    && selection.rows <= crate::prefill_capacity::MAX_ROWS
+                    && tile_offset
+                        .checked_add(rows)
+                        .is_some_and(|end| end <= self.tokens && end <= selection.rows),
+                "reconstructed KVarN guard exceeds chunk"
+            );
+            ensure!(
+                selection.ids.byte_len() >= selection.rows * SELECTED * 4
+                    && selection.valid.byte_len() >= selection.rows * SELECTED
+                    && selection.count.byte_len() >= selection.rows * 4
+                    && selection.status.byte_len() >= 4
+                    && effective_valid.byte_len() >= rows * SELECTED
+                    && safe_counts.byte_len() >= rows * 4,
+                "reconstructed KVarN guard geometry differs"
             );
             let count = upload(&self.metal, &u32::try_from(rows)?.to_le_bytes())?;
             let ids_offset = tile_offset * SELECTED * 4;

@@ -1,15 +1,30 @@
 //! One-row Qwen gated-residual read and folded write at the native BF16 boundary.
 
 #[cfg(target_os = "macos")]
+pub(crate) const GGUF_SOURCE: &str = include_str!("../kernels/metal/hc_gguf.metal");
+pub(crate) const NORM_SOURCE: &str = include_str!("../kernels/metal/hc_norm.metal");
+
+#[cfg(target_os = "macos")]
 mod gpu {
     use anyhow::{Context, Result, ensure};
     use half::bf16;
 
-    use crate::kquant::DenseMatvec;
+    use crate::kquant::{DenseMatvec, OutputPrecision, RawF16Pair};
     use crate::metal::{Batch, Binding, Buffer, InFlight, Metal, Pipeline};
+    use crate::package::gguf::qwen::Semantics;
     use crate::package::{DirectWeight, WeightFormat};
 
     const SOURCE: &str = include_str!("../kernels/metal/hc.metal");
+
+    fn check_matrix(weight: &DirectWeight, native: WeightFormat, shape: [usize; 2]) -> Result<()> {
+        ensure!(
+            weight.format.is_dense_storage(native) && weight.shape == shape,
+            "{} has the wrong format or matrix shape",
+            weight.role
+        );
+        crate::kquant::DenseGeometry::from_weight(weight)?;
+        Ok(())
+    }
     const BRANCHES: usize = 4;
     const WIDTH: usize = 2560;
     const EXPANDED: usize = BRANCHES * WIDTH;
@@ -27,19 +42,6 @@ mod gpu {
                 .iter()
                 .all(|word| bf16::from_bits(u16::from_le_bytes(*word)).is_finite()),
             "{name} contains nonfinite BF16 values"
-        );
-        Ok(())
-    }
-
-    fn weight_shape(
-        weight: &DirectWeight,
-        format: WeightFormat,
-        shape: [usize; 2],
-        name: &str,
-    ) -> Result<()> {
-        ensure!(
-            weight.format == format && weight.shape == shape,
-            "{name} has the wrong packed format or matrix shape"
         );
         Ok(())
     }
@@ -142,10 +144,14 @@ mod gpu {
         down: DenseMatvec,
         up: DenseMatvec,
         injection: Option<DenseMatvec>,
+        /// Down and injection rows of the GGUF front in one dispatch.
+        down_injection: Option<RawF16Pair>,
         norm_weight: Buffer,
         eps: Buffer,
         has_injection: Buffer,
         scratch: Scratch,
+        gamma: bool,
+        fused_f16_up: bool,
     }
 
     pub(crate) struct HcSharedWeights {
@@ -154,6 +160,7 @@ mod gpu {
         pub injection: Option<crate::kquant::DeviceMatrix>,
         pub norm: Buffer,
         pub epsilon: Buffer,
+        pub gamma: bool,
     }
 
     impl HcBlock {
@@ -164,6 +171,7 @@ mod gpu {
                 injection: self.injection.as_ref().map(DenseMatvec::shared_matrix),
                 norm: self.norm_weight.clone(),
                 epsilon: self.eps.clone(),
+                gamma: self.gamma,
             }
         }
         pub fn new(
@@ -175,37 +183,82 @@ mod gpu {
             eps: f32,
         ) -> Result<Self> {
             checked_bf16(norm_weight_bf16, EXPANDED, "HC norm weight")?;
+            Self::build(
+                metal,
+                norm_weight_bf16,
+                down_weight,
+                up_weight,
+                injection_weight,
+                eps,
+                false,
+            )
+        }
+
+        pub fn from_weights(
+            metal: &Metal,
+            norm: &DirectWeight,
+            down: &DirectWeight,
+            up: &DirectWeight,
+            injection: Option<&DirectWeight>,
+            eps: f32,
+        ) -> Result<Self> {
+            let norm = norm.small_parameter(&[10240], Semantics::Gamma)?;
+            Self::build(metal, &norm.bytes, down, up, injection, eps, norm.f32)
+        }
+
+        fn build(
+            metal: &Metal,
+            norm_bytes: &[u8],
+            down_weight: &DirectWeight,
+            up_weight: &DirectWeight,
+            injection_weight: Option<&DirectWeight>,
+            eps: f32,
+            gamma: bool,
+        ) -> Result<Self> {
             ensure!(
                 eps.is_finite() && eps > 0.0,
                 "HC epsilon must be finite and positive"
             );
-            weight_shape(
-                down_weight,
-                WeightFormat::Q6K,
-                [LOWRANK, EXPANDED],
-                "HC lowrank down",
-            )?;
-            weight_shape(
-                up_weight,
-                WeightFormat::Q8_0,
-                [EXPANDED, LOWRANK],
-                "HC lowrank up",
-            )?;
+            check_matrix(down_weight, WeightFormat::Q6K, [LOWRANK, EXPANDED])?;
+            check_matrix(up_weight, WeightFormat::Q8_0, [EXPANDED, LOWRANK])?;
             if let Some(weight) = injection_weight {
-                weight_shape(
-                    weight,
-                    WeightFormat::Q6K,
-                    [BRANCHES, EXPANDED],
-                    "HC injection",
-                )?;
+                check_matrix(weight, WeightFormat::Q6K, [BRANCHES, EXPANDED])?;
             }
-            let norm = metal.compile_msl_strict(SOURCE, "hc_norm")?;
-            let front = metal.compile_msl_strict(SOURCE, "hc_front")?;
-            let epilogue = metal.compile_msl_strict(SOURCE, "hc_epilogue")?;
+            let gguf_source = format!(
+                "{}\n{}",
+                include_str!("../kernels/metal/hc_batch.metal"),
+                super::GGUF_SOURCE
+            );
+            let source = if gamma { gguf_source.as_str() } else { SOURCE };
+            let fused_f16_up = gamma
+                && matches!(
+                    up_weight.format,
+                    WeightFormat::Gguf {
+                        codec: crate::ggml::Codec::F16,
+                        semantics: crate::package::gguf::qwen::Semantics::Plain,
+                    }
+                );
+            let norm = metal.compile_msl_strict(
+                super::NORM_SOURCE,
+                if gamma { "hc_norm_gamma" } else { "hc_norm" },
+            )?;
+            let front = metal
+                .compile_msl_strict(source, if gamma { "hc_batch_front" } else { "hc_front" })?;
+            let epilogue = metal.compile_msl_strict(
+                source,
+                if fused_f16_up {
+                    "hc_f16_up_mix"
+                } else if gamma {
+                    "hc_batch_mix"
+                } else {
+                    "hc_epilogue"
+                },
+            )?;
             ensure!(
                 norm.max_threads_per_threadgroup() >= 640
                     && front.max_threads_per_threadgroup() >= 64
-                    && epilogue.max_threads_per_threadgroup() >= 64,
+                    && epilogue.max_threads_per_threadgroup()
+                        >= if gamma && !fused_f16_up { 256 } else { 64 },
                 "Metal cannot dispatch released HC threadgroup geometry"
             );
             let down = DenseMatvec::new(metal, down_weight)?;
@@ -213,8 +266,12 @@ mod gpu {
             let injection = injection_weight
                 .map(|w| DenseMatvec::new(metal, w))
                 .transpose()?;
-            let norm_weight = metal.shared_buffer(EXPANDED * 2)?;
-            norm_weight.write_bytes(0, norm_weight_bf16)?;
+            let down_injection = match &injection {
+                Some(injection) if gamma => RawF16Pair::new(metal, &down, injection)?,
+                _ => None,
+            };
+            let norm_weight = metal.shared_buffer(norm_bytes.len())?;
+            norm_weight.write_bytes(0, norm_bytes)?;
             let eps_buffer = metal.shared_buffer(4)?;
             eps_buffer.write_bytes(0, &eps.to_le_bytes())?;
             let has_injection = metal.shared_buffer(4)?;
@@ -240,10 +297,13 @@ mod gpu {
                 down,
                 up,
                 injection,
+                down_injection,
                 norm_weight,
                 eps: eps_buffer,
                 has_injection,
                 scratch,
+                gamma,
+                fused_f16_up,
             })
         }
 
@@ -406,67 +466,71 @@ mod gpu {
                     BRANCHES * 640,
                     640,
                 )?;
-                batch.dispatch_1d(
-                    &self.front,
-                    &[
-                        Binding {
-                            buffer: &self.scratch.normalized,
-                            offset: 0,
+                if self.gamma {
+                    self.encode_gguf_projections(batch)?;
+                } else {
+                    batch.dispatch_1d(
+                        &self.front,
+                        &[
+                            Binding {
+                                buffer: &self.scratch.normalized,
+                                offset: 0,
+                            },
+                            down.binding(),
+                            injection.as_ref().unwrap_or(&down).binding(),
+                            Binding {
+                                buffer: &self.scratch.lowrank,
+                                offset: 0,
+                            },
+                            Binding {
+                                buffer: &self.scratch.injection,
+                                offset: 0,
+                            },
+                            Binding {
+                                buffer: &self.has_injection,
+                                offset: 0,
+                            },
+                            Binding {
+                                buffer: &self.scratch.projected_down,
+                                offset: 0,
+                            },
+                            Binding {
+                                buffer: &self.scratch.projected_injection,
+                                offset: 0,
+                            },
+                        ],
+                        if injection.is_some() {
+                            162 * 64
+                        } else {
+                            160 * 64
                         },
-                        down.binding(),
-                        injection.as_ref().unwrap_or(&down).binding(),
-                        Binding {
-                            buffer: &self.scratch.lowrank,
-                            offset: 0,
-                        },
-                        Binding {
-                            buffer: &self.scratch.injection,
-                            offset: 0,
-                        },
-                        Binding {
-                            buffer: &self.has_injection,
-                            offset: 0,
-                        },
-                        Binding {
-                            buffer: &self.scratch.projected_down,
-                            offset: 0,
-                        },
-                        Binding {
-                            buffer: &self.scratch.projected_injection,
-                            offset: 0,
-                        },
-                    ],
-                    if injection.is_some() {
-                        162 * 64
-                    } else {
-                        160 * 64
-                    },
-                    64,
-                )?;
-                batch.dispatch_1d(
-                    &self.epilogue,
-                    &[
-                        Binding {
-                            buffer: &self.scratch.lowrank,
-                            offset: 0,
-                        },
-                        up.binding(),
-                        Binding {
-                            buffer: &self.scratch.normalized,
-                            offset: 0,
-                        },
-                        Binding {
-                            buffer: &self.scratch.mixed,
-                            offset: 0,
-                        },
-                        Binding {
-                            buffer: &self.scratch.projected_up,
-                            offset: 0,
-                        },
-                    ],
-                    (WIDTH / 2) * 64,
-                    64,
-                )?;
+                        64,
+                    )?;
+                    batch.dispatch_1d(
+                        &self.epilogue,
+                        &[
+                            Binding {
+                                buffer: &self.scratch.lowrank,
+                                offset: 0,
+                            },
+                            up.binding(),
+                            Binding {
+                                buffer: &self.scratch.normalized,
+                                offset: 0,
+                            },
+                            Binding {
+                                buffer: &self.scratch.mixed,
+                                offset: 0,
+                            },
+                            Binding {
+                                buffer: &self.scratch.projected_up,
+                                offset: 0,
+                            },
+                        ],
+                        (WIDTH / 2) * 64,
+                        64,
+                    )?;
+                }
             }
             Ok(HcDeviceOutput {
                 mixed: self.scratch.mixed.clone(),
@@ -476,6 +540,113 @@ mod gpu {
                     .as_ref()
                     .map(|_| self.scratch.injection.clone()),
             })
+        }
+
+        /// GGUF projections after the norm: paired or separate down and
+        /// injection matvecs, the raw front, then the fused F16 up/mix or the
+        /// separate up and mix.
+        ///
+        /// # Safety
+        ///
+        /// The norm stage of the same batch has written the normalized scratch.
+        unsafe fn encode_gguf_projections(&self, batch: &mut Batch) -> Result<()> {
+            let up = self.up.shared_matrix();
+            // SAFETY: Fixed scratch lengths match the HC kernels, and the batch
+            // retains every buffer through completion.
+            unsafe {
+                match (&self.down_injection, &self.injection) {
+                    (Some(pair), Some(injection)) => pair.encode(
+                        batch,
+                        [&self.down, injection],
+                        &self.scratch.normalized,
+                        [
+                            &self.scratch.projected_down,
+                            &self.scratch.projected_injection,
+                        ],
+                    )?,
+                    _ => {
+                        self.down.encode(
+                            batch,
+                            &self.scratch.normalized,
+                            &self.scratch.projected_down,
+                            OutputPrecision::Bf16,
+                        )?;
+                        if let Some(projection) = &self.injection {
+                            projection.encode(
+                                batch,
+                                &self.scratch.normalized,
+                                &self.scratch.projected_injection,
+                                OutputPrecision::Bf16,
+                            )?;
+                        }
+                    }
+                }
+                let flags = [
+                    0u32.to_le_bytes(),
+                    u32::from(self.injection.is_some()).to_le_bytes(),
+                ]
+                .concat();
+                batch.dispatch_1d_with_inline(
+                    &self.front,
+                    [
+                        &self.scratch.projected_down,
+                        &self.scratch.projected_injection,
+                        &self.scratch.lowrank,
+                        &self.scratch.injection,
+                    ]
+                    .map(|buffer| Binding { buffer, offset: 0 })
+                    .as_slice(),
+                    &[&flags],
+                    LOWRANK,
+                    64,
+                )?;
+                if self.fused_f16_up {
+                    batch.dispatch_1d(
+                        &self.epilogue,
+                        &[
+                            Binding {
+                                buffer: &self.scratch.lowrank,
+                                offset: 0,
+                            },
+                            up.binding(),
+                            Binding {
+                                buffer: &self.scratch.normalized,
+                                offset: 0,
+                            },
+                            Binding {
+                                buffer: &self.scratch.mixed,
+                                offset: 0,
+                            },
+                            Binding {
+                                buffer: &self.scratch.projected_up,
+                                offset: 0,
+                            },
+                        ],
+                        (WIDTH / 2) * 64,
+                        64,
+                    )?;
+                } else {
+                    self.up.encode(
+                        batch,
+                        &self.scratch.lowrank,
+                        &self.scratch.projected_up,
+                        OutputPrecision::Bf16,
+                    )?;
+                    batch.dispatch_1d(
+                        &self.epilogue,
+                        [
+                            &self.scratch.projected_up,
+                            &self.scratch.normalized,
+                            &self.scratch.mixed,
+                        ]
+                        .map(|buffer| Binding { buffer, offset: 0 })
+                        .as_slice(),
+                        WIDTH,
+                        256,
+                    )?;
+                }
+            }
+            Ok(())
         }
 
         pub fn run(
@@ -488,6 +659,12 @@ mod gpu {
                 .context("HC read command")
         }
     }
+    #[cfg(test)]
+    mod gguf_tests;
+    #[cfg(test)]
+    mod gguf_up_tests;
+    #[cfg(test)]
+    mod lane_epilogue_tests;
 }
 
 #[cfg(target_os = "macos")]

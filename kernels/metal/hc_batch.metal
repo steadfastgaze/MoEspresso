@@ -16,63 +16,6 @@ inline ushort hcb_sigmoid(ushort value) {
     return x < 0.0f ? y : hcb_word(1.0f - hcb_float(y));
 }
 
-kernel void hc_batch_norm(
-    const device ushort* residual [[buffer(0)]],
-    const device ushort* weight [[buffer(1)]],
-    const device ushort* pending [[buffer(2)]],
-    const device ushort* injection [[buffer(3)]],
-    device ushort* normalized [[buffer(4)]],
-    device ushort* updated [[buffer(5)]],
-    const constant float* eps [[buffer(6)]],
-    const constant uint* flags [[buffer(7)]],
-    uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]
-) {
-    threadgroup float partials[80];
-    threadgroup float inverse[4];
-    float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint branch = 0; branch < 4; ++branch) {
-        for (uint j = 0; j < 4; ++j) {
-            uint d = tid * 4 + j;
-            uint index = row * 10240 + branch * 2560 + d;
-            ushort value = residual[index];
-            if (flags[0]) {
-                ushort delta = hcb_word(hcb_float(pending[row * 2560 + d])
-                    * hcb_float(injection[row * 4 + branch]));
-                value = hcb_word(hcb_float(value) + hcb_float(delta));
-            }
-            updated[index] = value;
-            float x = hcb_float(value);
-            volatile float square = x * x;
-            sums[branch] += square;
-        }
-        sums[branch] = simd_sum(sums[branch]);
-        if (lane == 0) partials[sg * 4 + branch] = sums[branch];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) {
-        for (uint branch = 0; branch < 4; ++branch) {
-            float sum = simd_sum(lane < 20 ? partials[lane * 4 + branch] : 0.0f);
-            if (lane == 0) {
-                volatile float mean = sum * (1.0f / 2560.0f);
-                volatile float stabilized = mean + eps[0];
-                inverse[branch] = metal::precise::rsqrt(stabilized);
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-    for (uint branch = 0; branch < 4; ++branch) {
-        for (uint d = tid; d < 2560; d += 640) {
-            uint local = branch * 2560 + d;
-            uint index = row * 10240 + local;
-            float unit = hcb_float(updated[index]) * inverse[branch];
-            normalized[index] = hcb_word(unit * (1.0f + hcb_float(weight[local])));
-        }
-    }
-}
-
 kernel void hc_batch_front(
     const device ushort* down [[buffer(0)]],
     const device ushort* projected_injection [[buffer(1)]],

@@ -399,22 +399,39 @@ fn validate_selected_header(file: &mut File, entry: &Entry, engine: &Engine) -> 
     file.read_exact(&mut head)?;
     let expected = expected_layout(&engine.config, engine.max_context, entry.frontier as usize)
         .map_err(|_| InvalidCheckpoint("indexed checkpoint frontier differs from engine"))?;
+    validate_selected_header_values(
+        &head,
+        entry,
+        (expected.0, expected.1),
+        engine.cache_producer_version,
+        engine.config.eos_token_id,
+    )?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(())
+}
+
+fn validate_selected_header_values(
+    head: &[u8; HEADER_BYTES],
+    entry: &Entry,
+    expected: (u64, u32),
+    producer_version: u32,
+    eos: u32,
+) -> Result<()> {
     if &head[..16] != MAGIC
-        || field_u32(&head, 16) != WIRE_VERSION
+        || field_u32(head, 16) != WIRE_VERSION
         || head[20..52] != entry.scope
         || head[52..84] != entry.prefix
-        || field_u64(&head, 84) != u64::from(entry.frontier)
-        || field_u64(&head, 92) != entry.file_bytes
+        || field_u64(head, 84) != u64::from(entry.frontier)
+        || field_u64(head, 92) != entry.file_bytes
         || entry.file_bytes != expected.0
-        || field_u32(&head, 100) != expected.1
-        || field_u32(&head, 104) != 0
-        || u64::from(field_u32(&head, 108)) < u64::from(entry.frontier)
-        || field_u32(&head, 112) != PRODUCER_VERSION
-        || field_u32(&head, 116) != engine.config.eos_token_id
+        || field_u32(head, 100) != expected.1
+        || field_u32(head, 104) != 0
+        || u64::from(field_u32(head, 108)) < u64::from(entry.frontier)
+        || field_u32(head, 112) != producer_version
+        || field_u32(head, 116) != eos
     {
         return Err(InvalidCheckpoint("indexed checkpoint metadata differs from payload").into());
     }
-    file.seek(SeekFrom::Start(0))?;
     Ok(())
 }
 
@@ -969,6 +986,44 @@ mod tests {
         assert!(index.validate().is_err());
         index.next_recency = u64::MAX;
         assert!(index.next_time().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_header_rejects_other_numerical_producer() -> Result<()> {
+        let entry = row(0, 512, 1, &vec![7; 512]);
+        let mut head = [0u8; HEADER_BYTES];
+        head[..16].copy_from_slice(MAGIC);
+        head[16..20].copy_from_slice(&WIRE_VERSION.to_le_bytes());
+        head[20..52].copy_from_slice(&entry.scope);
+        head[52..84].copy_from_slice(&entry.prefix);
+        head[84..92].copy_from_slice(&512u64.to_le_bytes());
+        head[92..100].copy_from_slice(&entry.file_bytes.to_le_bytes());
+        head[100..104].copy_from_slice(&159u32.to_le_bytes());
+        head[108..112].copy_from_slice(&1024u32.to_le_bytes());
+        head[116..120].copy_from_slice(&248044u32.to_le_bytes());
+        for producer in [4u32, 5] {
+            head[112..116].copy_from_slice(&producer.to_le_bytes());
+            for expected in [4, 5] {
+                let result = validate_selected_header_values(
+                    &head,
+                    &entry,
+                    (entry.file_bytes, 159),
+                    expected,
+                    248044,
+                );
+                if producer == expected {
+                    result?;
+                } else {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .downcast_ref::<InvalidCheckpoint>()
+                            .is_some()
+                    );
+                }
+            }
+        }
         Ok(())
     }
 

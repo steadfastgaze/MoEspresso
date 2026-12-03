@@ -15,6 +15,14 @@ pub const HEAD_WIDTH: usize = 256;
 pub const ROTARY_WIDTH: usize = 64;
 pub const ROPE_BASE: f32 = 10_000_000.0;
 
+pub(crate) fn norm_source(source: &str, gamma: bool) -> String {
+    if gamma {
+        format!("#define QSA_GGUF_NORMS 1\n{source}")
+    } else {
+        source.to_owned()
+    }
+}
+
 /// The shared one-token factors are BF16 after FP32 frequency and trig math.
 #[derive(Clone, Debug)]
 pub struct QsaRopeFactors {
@@ -48,7 +56,8 @@ mod gpu {
 
     use crate::kquant::{DenseMatvec, OutputPrecision};
     use crate::metal::{Batch, Binding, Buffer, Metal, Pipeline};
-    use crate::package::{Package, WeightFormat};
+    use crate::package::Package;
+    use crate::package::gguf::qwen::Semantics;
 
     const MSL: &str = include_str!("../kernels/metal/qsa_projection.metal");
     const EPSILON: f32 = 1e-6;
@@ -148,28 +157,23 @@ mod gpu {
     ) -> Result<DenseMatvec> {
         let weight = package.direct_weight(&path)?;
         ensure!(
-            weight.format == WeightFormat::Q6K && weight.shape == [output, HIDDEN],
+            weight.format.is_quantized_projection() && weight.shape == [output, HIDDEN],
             "{path} differs from the released Q6_K QSA projection"
         );
         DenseMatvec::new(metal, &weight)
     }
 
-    fn norm(metal: &Metal, package: &Package, path: String, width: usize) -> Result<Buffer> {
-        let weight = package.direct_weight(&path)?;
-        ensure!(
-            weight.format == WeightFormat::Bf16 && weight.shape == [width],
-            "{path} differs from the released QSA norm"
-        );
-        ensure!(
-            weight
-                .bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .all(|word| { bf16::from_bits(u16::from_le_bytes(*word)).is_finite() }),
-            "{path} contains nonfinite norm weights"
-        );
-        uploaded(metal, &weight.bytes)
+    pub(crate) fn norm(
+        metal: &Metal,
+        package: &Package,
+        path: String,
+        width: usize,
+    ) -> Result<(Buffer, bool)> {
+        let norm = package
+            .direct_weight(&path)?
+            .small_parameter(&[width], Semantics::Gamma)
+            .context(path)?;
+        Ok((uploaded(metal, &norm.bytes)?, norm.f32))
     }
 
     struct Scratch {
@@ -237,6 +241,7 @@ mod gpu {
         query_norm: Buffer,
         key_norm: Buffer,
         epsilon: Buffer,
+        norm_gamma: bool,
         pipeline: Pipeline,
         scratch: Scratch,
     }
@@ -247,6 +252,7 @@ mod gpu {
         pub query_norm: Buffer,
         pub key_norm: Buffer,
         pub epsilon: Buffer,
+        pub norm_gamma: bool,
     }
 
     impl QsaProjector {
@@ -258,12 +264,13 @@ mod gpu {
                 query_norm: self.query_norm.clone(),
                 key_norm: self.key_norm.clone(),
                 epsilon: self.epsilon.clone(),
+                norm_gamma: self.norm_gamma,
             }
         }
         pub fn new(metal: &Metal, package: &Package, layer: usize) -> Result<Self> {
             ensure!(
-                layer < 48 && layer % 4 == 3,
-                "released QSA uses layers 3, 7, ..., 47"
+                layer == 48 || (layer < 48 && layer % 4 == 3),
+                "released QSA uses layers 3, 7, ..., 47 and the prediction layer"
             );
             let prefix = format!("layers.{layer}.mixer.module");
             let index = projection(
@@ -275,16 +282,23 @@ mod gpu {
             let query = projection(metal, package, format!("{prefix}.q_proj"), 12288)?;
             let key = projection(metal, package, format!("{prefix}.k_proj"), 512)?;
             let value = projection(metal, package, format!("{prefix}.v_proj"), 512)?;
-            let index_norm = norm(
+            let (index_norm, norm_gamma) = norm(
                 metal,
                 package,
                 format!("{prefix}.indexer.q_layernorm"),
                 INDEX_HEAD_WIDTH,
             )?;
-            let query_norm = norm(metal, package, format!("{prefix}.q_norm"), HEAD_WIDTH)?;
-            let key_norm = norm(metal, package, format!("{prefix}.k_norm"), HEAD_WIDTH)?;
+            let (query_norm, query_gamma) =
+                norm(metal, package, format!("{prefix}.q_norm"), HEAD_WIDTH)?;
+            let (key_norm, key_gamma) =
+                norm(metal, package, format!("{prefix}.k_norm"), HEAD_WIDTH)?;
+            ensure!(
+                norm_gamma == query_gamma && norm_gamma == key_gamma,
+                "QSA norm storage conventions differ"
+            );
             let epsilon = uploaded(metal, &EPSILON.to_le_bytes())?;
-            let pipeline = metal.compile_msl_strict(MSL, "qsa_project_rope_one")?;
+            let pipeline =
+                metal.compile_msl_strict(&norm_source(MSL, norm_gamma), "qsa_project_rope_one")?;
             ensure!(
                 pipeline.max_threads_per_threadgroup() >= 32,
                 "QSA projection requires one 32-thread SIMD group"
@@ -314,6 +328,7 @@ mod gpu {
                 query_norm,
                 key_norm,
                 epsilon,
+                norm_gamma,
                 pipeline,
                 scratch,
             })
@@ -522,6 +537,7 @@ pub use gpu::{QsaProjectionOutput, QsaProjectionStages, QsaProjector, QsaRope};
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[cfg(target_os = "macos")]
     use crate::{metal::Metal, package::Package};
     #[cfg(target_os = "macos")]

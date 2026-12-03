@@ -13,6 +13,15 @@ inline void qi_bad(device atomic_uint* status) {
     atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
 }
 
+
+#ifdef QSA_GGUF_NORMS
+typedef float qid_norm_t;
+inline float qid_norm_scale(float weight) { return weight; }
+#else
+typedef ushort qid_norm_t;
+inline float qid_norm_scale(ushort weight) { return 1.0f + qi_value(weight); }
+#endif
+
 kernel void qsa_device_copy(
     const device uchar* source [[buffer(0)]],
     device uchar* target [[buffer(1)]],
@@ -34,7 +43,7 @@ kernel void qsa_device_pending(
 kernel void qsa_device_compress(
     const device ushort* pending [[buffer(0)]],
     const device ushort* raw [[buffer(1)]],
-    const device ushort* weight [[buffer(2)]],
+    const device qid_norm_t* weight [[buffer(2)]],
     const device ushort* cosine [[buffer(3)]],
     const device ushort* sine [[buffer(4)]],
     device ushort* compressed [[buffer(5)]],
@@ -61,7 +70,7 @@ kernel void qsa_device_compress(
     threadgroup ushort normalized[128];
     for (uint i = 0u; i < 4u; ++i) {
         const uint channel = tid * 4u + i;
-        normalized[channel] = qi_bf16(mean[i] * inv * (1.0f + qi_value(weight[channel])));
+        normalized[channel] = qi_bf16(mean[i] * inv * qid_norm_scale(weight[channel]));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = 0u; i < 4u; ++i) {
@@ -85,7 +94,7 @@ kernel void qsa_device_compress(
 kernel void qsa_device_compress_chunk(
     const device ushort* pending [[buffer(0)]],
     const device ushort* raw [[buffer(1)]],
-    const device ushort* weight [[buffer(2)]],
+    const device qid_norm_t* weight [[buffer(2)]],
     device ushort* compressed [[buffer(3)]],
     device atomic_uint* status [[buffer(4)]],
     const constant uint* args [[buffer(5)]],
@@ -116,7 +125,7 @@ kernel void qsa_device_compress_chunk(
     threadgroup ushort normalized[128];
     for (uint i = 0u; i < 4u; ++i) {
         const uint channel = tid * 4u + i;
-        normalized[channel] = qi_bf16(mean[i] * inv * (1.0f + qi_value(weight[channel])));
+        normalized[channel] = qi_bf16(mean[i] * inv * qid_norm_scale(weight[channel]));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = 0u; i < 4u; ++i) {
@@ -152,6 +161,13 @@ kernel void qsa_device_pending_tail(
     const ushort bits = raw[(absolute - frontier) * 128u + channel];
     if ((bits & 0x7f80u) == 0x7f80u) qi_bad(status);
     pending[index] = bits;
+}
+
+kernel void qsa_device_copy_rows(
+    const device ushort* raw [[buffer(0)]],
+    device ushort* rows [[buffer(1)]],
+    uint index [[thread_position_in_grid]]) {
+    rows[index] = raw[index];
 }
 
 kernel void qsa_device_score(

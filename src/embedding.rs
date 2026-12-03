@@ -1,32 +1,48 @@
-//! Q8_0 token embedding lookup without expanding the embedding table.
+//! Token embedding row lookup without expanding the embedding table.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use half::{bf16, f16};
 
+use crate::ggml::Codec;
+use crate::package::gguf::qwen::Semantics;
 use crate::package::{DirectWeight, WeightFormat};
 
+/// Rows are native Q8_0 blocks or the BF16 words of the supported GGUF files.
 pub struct Embedding {
     packed: Vec<u8>,
     vocabulary: usize,
     width: usize,
     row_bytes: usize,
+    bf16: bool,
 }
 
 impl Embedding {
     pub fn new(weight: DirectWeight) -> Result<Self> {
-        ensure!(
-            weight.format == WeightFormat::Q8_0 && weight.shape.len() == 2,
-            "token embedding requires a Q8_0 matrix"
-        );
+        let bf16 = match weight.format {
+            WeightFormat::Q8_0 => false,
+            WeightFormat::Gguf {
+                codec: Codec::Bf16,
+                semantics: Semantics::Plain,
+            } => true,
+            _ => bail!("token embedding requires a Q8_0 or BF16 matrix"),
+        };
+        ensure!(weight.shape.len() == 2, "token embedding requires a matrix");
         let vocabulary = weight.shape[0];
         let width = weight.shape[1];
-        ensure!(
-            vocabulary > 0 && width > 0 && width.is_multiple_of(32),
-            "invalid Q8_0 embedding dimensions"
-        );
-        let row_bytes = (width / 32)
-            .checked_mul(34)
-            .context("embedding row size overflow")?;
+        let row_bytes = if bf16 {
+            ensure!(
+                vocabulary > 0 && width > 0,
+                "invalid BF16 embedding dimensions"
+            );
+            width.checked_mul(2)
+        } else {
+            ensure!(
+                vocabulary > 0 && width > 0 && width.is_multiple_of(32),
+                "invalid Q8_0 embedding dimensions"
+            );
+            (width / 32).checked_mul(34)
+        }
+        .context("embedding row size overflow")?;
         ensure!(
             vocabulary.checked_mul(row_bytes) == Some(weight.bytes.len()),
             "embedding byte count differs from matrix shape"
@@ -36,6 +52,7 @@ impl Embedding {
             vocabulary,
             width,
             row_bytes,
+            bf16,
         })
     }
 
@@ -60,6 +77,12 @@ impl Embedding {
         for (&token, output_row) in tokens.iter().zip(output.chunks_exact_mut(self.width)) {
             let offset = token as usize * self.row_bytes;
             let row = &self.packed[offset..offset + self.row_bytes];
+            if self.bf16 {
+                for (source, destination) in row.as_chunks::<2>().0.iter().zip(output_row) {
+                    *destination = u16::from_le_bytes(*source);
+                }
+                continue;
+            }
             for (block, out) in row
                 .as_chunks::<34>()
                 .0
@@ -133,5 +156,28 @@ mod tests {
         assert!(embedding.lookup_into(&[0, 3], &mut output).is_err());
         assert_eq!(output, [0xabcd; 64]);
         assert!(embedding.lookup_into(&[0], &mut output).is_err());
+    }
+
+    #[test]
+    fn gguf_bf16_selected_rows_preserve_every_bit() -> Result<()> {
+        let words = [0x8000u16, 0x0001, 0x7fc1, 0x7f80, 0xff80, 0x3f80];
+        let embedding = Embedding::new(DirectWeight {
+            role: "embed_tokens".into(),
+            format: WeightFormat::Gguf {
+                codec: crate::ggml::Codec::Bf16,
+                semantics: crate::package::gguf::qwen::Semantics::Plain,
+            },
+            shape: vec![2, 3],
+            bytes: words.into_iter().flat_map(u16::to_le_bytes).collect(),
+        })?;
+        let mut output = [0; 9];
+        embedding.lookup_into(&[1, 0, 1], &mut output)?;
+        assert_eq!(
+            output,
+            [
+                0x7f80, 0xff80, 0x3f80, 0x8000, 0x0001, 0x7fc1, 0x7f80, 0xff80, 0x3f80
+            ]
+        );
+        Ok(())
     }
 }

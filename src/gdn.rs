@@ -1,4 +1,10 @@
 //! One-token Qwen gated-delta cell with caller-owned recurrent state.
+//!
+//! GGUF uses original FP32 parameters and tiled value heads, while transient
+//! activations and convolution history retain the BF16 operator boundary.
+
+#[cfg(target_os = "macos")]
+pub(crate) mod parameters;
 
 #[cfg(target_os = "macos")]
 mod gpu {
@@ -7,7 +13,7 @@ mod gpu {
 
     use crate::kquant::{DenseMatvec, OutputPrecision};
     use crate::metal::{Batch, Binding, Buffer, InFlight, Metal, Pipeline};
-    use crate::package::{DirectWeight, WeightFormat};
+    use crate::package::DirectWeight;
 
     const SOURCE: &str = include_str!("../kernels/metal/gdn.metal");
     const HIDDEN: usize = 2560;
@@ -18,22 +24,6 @@ mod gpu {
     const HEAD_WIDTH: usize = 128;
     const RECURRENT_BYTES: usize = HEADS * HEAD_WIDTH * HEAD_WIDTH * 4;
     const CONV_BYTES: usize = 3 * CONV * 2;
-
-    fn raw(weight: &DirectWeight, shape: &[usize], name: &str) -> Result<()> {
-        ensure!(
-            weight.format == WeightFormat::Bf16 && weight.shape == shape,
-            "{name} must have the released BF16 shape"
-        );
-        finite_bf16(&weight.bytes, shape.iter().product(), name)
-    }
-
-    fn q6(weight: &DirectWeight, shape: [usize; 2], name: &str) -> Result<()> {
-        ensure!(
-            weight.format == WeightFormat::Q6K && weight.shape == shape,
-            "{name} must have the released Q6_K shape"
-        );
-        Ok(())
-    }
 
     fn finite_bf16(bytes: &[u8], words: usize, name: &str) -> Result<()> {
         ensure!(
@@ -154,6 +144,40 @@ mod gpu {
             );
             std::mem::swap(&mut self.conv, next_conv);
             self.valid = false;
+            Ok(())
+        }
+
+        /// Keep the first `kept` of `rows` verified rows, given the state after
+        /// the last kept row in `recurrent`, or before the first row when
+        /// `kept` is zero, and the history before the first row in `previous`.
+        /// `recurrent` becomes reusable rollback storage.
+        pub(crate) fn rewind_verified_rows(
+            &mut self,
+            rows: usize,
+            kept: usize,
+            recurrent: &mut Buffer,
+            previous: &Buffer,
+        ) -> Result<()> {
+            ensure!(
+                self.valid
+                    && kept < rows
+                    && rows <= 3
+                    && self.frontier >= (rows - kept) as u64
+                    && previous.byte_len() == CONV_BYTES,
+                "GDN verified rows cannot be undone"
+            );
+            let mut old = vec![0u8; CONV_BYTES];
+            previous.read_bytes(0, &mut old)?;
+            let mut new = vec![0u8; CONV_BYTES];
+            self.conv.read_bytes(0, &mut new)?;
+            let row = CONV * 2;
+            // The history is the last three rows of [old, verified rows].
+            let mut timeline = old;
+            timeline.extend_from_slice(&new[(3 - rows) * row..]);
+            self.conv
+                .write_bytes(0, &timeline[kept * row..(kept + 3) * row])?;
+            std::mem::swap(&mut self.recurrent, recurrent);
+            self.frontier -= (rows - kept) as u64;
             Ok(())
         }
 
@@ -344,7 +368,7 @@ mod gpu {
         norm_weight: Buffer,
         eps: Buffer,
         scratch: Scratch,
-        stacked_front: Option<input_front::StackedFront>,
+        gguf_tiled: bool,
     }
 
     pub(crate) struct GdnSharedWeights {
@@ -354,6 +378,7 @@ mod gpu {
         pub dt_bias: Buffer,
         pub norm: Buffer,
         pub epsilon: Buffer,
+        pub gguf_tiled: bool,
     }
 
     impl GdnCell {
@@ -366,34 +391,23 @@ mod gpu {
                 dt_bias: self.dt_bias.clone(),
                 norm: self.norm_weight.clone(),
                 epsilon: self.eps.clone(),
+                gguf_tiled: self.gguf_tiled,
             }
         }
         pub fn new(metal: &Metal, weights: GdnWeights<'_>) -> Result<Self> {
-            q6(weights.qkv, [CONV, HIDDEN], "GDN qkv")?;
-            q6(weights.gate, [VALUE, HIDDEN], "GDN gate")?;
-            q6(weights.beta, [HEADS, HIDDEN], "GDN beta")?;
-            q6(weights.decay, [HEADS, HIDDEN], "GDN decay")?;
-            q6(weights.output, [HIDDEN, VALUE], "GDN output")?;
-            ensure!(
-                weights.conv.shape == [CONV, 1, 4] || weights.conv.shape == [CONV, 4, 1],
-                "GDN convolution weight must have four taps per channel"
-            );
-            ensure!(
-                weights.conv.format == WeightFormat::Bf16
-                    && weights.conv.bytes.len() == CONV * 4 * 2,
-                "GDN convolution weight has incompatible BF16 storage"
-            );
-            finite_bf16(&weights.conv.bytes, CONV * 4, "GDN convolution weight")?;
-            raw(weights.a_log, &[HEADS], "GDN A_log")?;
-            raw(weights.dt_bias, &[HEADS], "GDN dt_bias")?;
-            raw(weights.norm, &[HEAD_WIDTH], "GDN norm weight")?;
-            ensure!(
-                weights.eps.is_finite() && weights.eps > 0.0,
-                "GDN norm epsilon must be finite and positive"
-            );
-            let prepare = metal.compile_msl_strict(SOURCE, "gdn_prepare")?;
-            let recurrence = metal.compile_msl_strict(SOURCE, "gdn_recurrence")?;
-            let norm_gate = metal.compile_msl_strict(SOURCE, "gdn_norm_gate")?;
+            let parameters = super::parameters::resolve(&weights)?;
+            let gguf_tiled = parameters.gguf_tiled;
+            let pipeline = |name: &str| {
+                let function = if gguf_tiled {
+                    format!("{name}_gguf")
+                } else {
+                    name.to_owned()
+                };
+                metal.compile_msl_strict(SOURCE, &function)
+            };
+            let prepare = pipeline("gdn_prepare")?;
+            let recurrence = pipeline("gdn_recurrence")?;
+            let norm_gate = pipeline("gdn_norm_gate")?;
             ensure!(
                 prepare.max_threads_per_threadgroup() >= 32
                     && recurrence.max_threads_per_threadgroup() >= 128
@@ -419,14 +433,6 @@ mod gpu {
             let gate = DenseMatvec::new(metal, weights.gate)?;
             let beta = DenseMatvec::new(metal, weights.beta)?;
             let decay = DenseMatvec::new(metal, weights.decay)?;
-            let stacked_front = if input_front::preferred_for_device(&metal.device_name()) {
-                Some(input_front::StackedFront::new(
-                    metal,
-                    [&qkv, &gate, &beta, &decay],
-                )?)
-            } else {
-                None
-            };
             Ok(Self {
                 metal: metal.clone(),
                 qkv,
@@ -437,13 +443,13 @@ mod gpu {
                 prepare,
                 recurrence,
                 norm_gate,
-                conv_weight: uploaded(metal, &weights.conv.bytes)?,
-                a_log: uploaded(metal, &weights.a_log.bytes)?,
-                dt_bias: uploaded(metal, &weights.dt_bias.bytes)?,
-                norm_weight: uploaded(metal, &weights.norm.bytes)?,
+                conv_weight: uploaded(metal, &parameters.conv)?,
+                a_log: uploaded(metal, &parameters.rate)?,
+                dt_bias: uploaded(metal, &parameters.bias)?,
+                norm_weight: uploaded(metal, &parameters.norm)?,
                 eps: uploaded(metal, &weights.eps.to_le_bytes())?,
                 scratch,
-                stacked_front,
+                gguf_tiled,
             })
         }
 
@@ -479,19 +485,6 @@ mod gpu {
             batch: &mut Batch,
             hidden: &Buffer,
         ) -> Result<()> {
-            if let Some(front) = &self.stacked_front {
-                front.encode(
-                    batch,
-                    hidden,
-                    [
-                        &self.scratch.qkv,
-                        &self.scratch.gate,
-                        &self.scratch.beta_logits,
-                        &self.scratch.decay_logits,
-                    ],
-                )?;
-                return Ok(());
-            }
             // SAFETY: The cell validated all four matrix shapes, and its
             // scratch owns distinct complete BF16 output allocations.
             unsafe {
@@ -669,13 +662,11 @@ mod gpu {
         }
     }
 
-    mod input_front;
-
-    #[cfg(test)]
-    mod projection_tests;
-
     #[cfg(test)]
     mod cell_tests;
+
+    #[cfg(test)]
+    mod gguf_tests;
 
     #[cfg(test)]
     mod state_tests {
@@ -697,6 +688,52 @@ mod gpu {
             }
             recurrent[RECURRENT_BYTES - 4..].copy_from_slice(&f32::MAX.to_le_bytes());
             GdnState::validate_parts(&conv, &recurrent).unwrap();
+        }
+
+        #[test]
+        fn rewinding_verified_rows_keeps_the_history_ending_at_the_last_kept_row() -> Result<()> {
+            use crate::metal::testing::upload;
+            let metal = Metal::new()?;
+            // Each history row holds its position in the timeline, so a window
+            // of three rows names the positions it covers.
+            let history = |rows: &[u8]| -> Vec<u8> {
+                rows.iter().flat_map(|&row| vec![row; CONV * 2]).collect()
+            };
+            let state = |rows: u8, frontier: u64| -> Result<GdnState> {
+                // Verification leaves the last three rows of the older history
+                // 1, 2, 3 followed by the verified rows 4 onward.
+                let conv = upload(&metal, &history(&[rows + 1, rows + 2, rows + 3]))?;
+                let recurrent = upload(&metal, &vec![1; RECURRENT_BYTES])?;
+                GdnState::from_buffers(conv, recurrent, frontier)
+            };
+            let previous = upload(&metal, &history(&[1, 2, 3]))?;
+            for rows in 2..=3u8 {
+                for kept in 0..rows {
+                    let mut state = state(rows, 10)?;
+                    let mut rollback = upload(&metal, &vec![2; RECURRENT_BYTES])?;
+                    state.rewind_verified_rows(
+                        rows.into(),
+                        kept.into(),
+                        &mut rollback,
+                        &previous,
+                    )?;
+                    let (conv, recurrent) = state.snapshot()?;
+                    assert_eq!(conv, history(&[kept + 1, kept + 2, kept + 3]));
+                    assert!(recurrent.iter().all(|&byte| byte == 2));
+                    assert_eq!(state.frontier()?, 10 - u64::from(rows - kept));
+                }
+            }
+            let mut rollback = upload(&metal, &vec![2; RECURRENT_BYTES])?;
+            for (rows, kept, frontier) in [(2, 2, 10), (4, 0, 10), (3, 1, 1)] {
+                let mut state = state(rows, frontier)?;
+                let rows = rows.into();
+                let rewind = state.rewind_verified_rows(rows, kept, &mut rollback, &previous);
+                assert!(
+                    rewind.is_err(),
+                    "rows {rows} kept {kept} frontier {frontier}"
+                );
+            }
+            Ok(())
         }
     }
 }

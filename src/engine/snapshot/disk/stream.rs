@@ -301,6 +301,7 @@ pub(super) fn read_session(
         file_bytes,
         expected,
         sections,
+        engine.cache_producer_version,
         engine.config.eos_token_id,
     )
     .context(InvalidCheckpoint("checkpoint header geometry differs"))?;
@@ -410,6 +411,8 @@ pub(super) fn read_session(
         logits_device,
         last_logits_bf16: OnceCell::new(),
         producer_spans: vec![ProducerSpan::Restored { count: frontier }],
+        draft: None,
+        speculation: Default::default(),
     };
     engine.validate_snapshot_source(&session)?;
     Ok(Some(session))

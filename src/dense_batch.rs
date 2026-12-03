@@ -2,22 +2,127 @@
 //!
 //! Quantized matrices remain packed and are decoded into BF16 tiles. Batch
 //! projection uses a separate numerical path from single-token `DenseMatvec`.
+//! Raw F16 and F32 weights retain their values without a BF16 weight round,
+//! and selected GGUF matmuls use half operands when conversion preserves
+//! values, falling back to FP32 otherwise.
 //! Dispatch preserves the SIMD Max-class reference contract, including its
 //! small-row crossovers and split-K fold, without selecting NAX variants.
 
-use crate::kquant::DenseGeometry;
-use crate::package::WeightFormat;
+use crate::kquant::{DenseGeometry, DenseWire};
 use anyhow::{Context, Result, ensure};
 
 pub const METAL_SOURCE: &str = include_str!("../kernels/metal/dense_batch.metal");
 pub const MIN_ROWS: usize = 1;
 pub const MAX_ROWS: usize = crate::prefill_capacity::MAX_ROWS;
+const RAW_SPLITS: usize = 32;
+
+#[cfg(any(target_os = "macos", test))]
+fn gguf_hc_injection(geometry: DenseGeometry) -> bool {
+    matches!(
+        geometry.format(),
+        crate::package::WeightFormat::Gguf {
+            codec: crate::ggml::Codec::F16,
+            semantics: crate::package::gguf::qwen::Semantics::Plain,
+        }
+    ) && geometry.output() == 4
+        && geometry.input() == 10240
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn native_hc_injection(geometry: DenseGeometry) -> bool {
+    geometry.format() == crate::package::WeightFormat::Q6K
+        && geometry.output() == 4
+        && geometry.input() == 10240
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn gguf_vector_addresses_aligned(geometry: DenseGeometry, input: u64, weight: u64) -> bool {
+    use crate::ggml::Codec;
+    use crate::package::WeightFormat;
+    gguf_half_control_name(geometry).is_some()
+        && input != 0
+        && weight != 0
+        && input.is_multiple_of(8)
+        && match geometry.format() {
+            WeightFormat::Gguf {
+                codec: Codec::F16, ..
+            } => weight.is_multiple_of(8),
+            WeightFormat::Gguf {
+                codec: Codec::Q8_0, ..
+            } => weight.is_multiple_of(2),
+            _ => false,
+        }
+}
+
+/// Dense GGUF projection shapes, as (output, input), with half-operand kernels.
+#[cfg(any(target_os = "macos", test))]
+const GGUF_HALF_F16_SHAPES: [(usize, usize); 2] = [(320, 10240), (10240, 320)];
+#[cfg(any(target_os = "macos", test))]
+const GGUF_HALF_Q8_SHAPES: [(usize, usize); 7] = [
+    (10240, 2560),
+    (6144, 2560),
+    (2560, 6144),
+    (640, 2560),
+    (2560, 640),
+    (12288, 2560),
+    (512, 2560),
+];
+
+#[cfg(any(target_os = "macos", test))]
+fn gguf_half_control_name(geometry: DenseGeometry) -> Option<&'static str> {
+    use crate::ggml::Codec;
+    use crate::package::WeightFormat;
+    use crate::package::gguf::qwen::Semantics;
+    let WeightFormat::Gguf {
+        codec,
+        semantics: Semantics::Plain,
+    } = geometry.format()
+    else {
+        return None;
+    };
+    let shape = (geometry.output(), geometry.input());
+    match codec {
+        Codec::F16 if GGUF_HALF_F16_SHAPES.contains(&shape) => {
+            Some("dense_batch_gguf_f16_half_control")
+        }
+        Codec::Q8_0 if GGUF_HALF_Q8_SHAPES.contains(&shape) => {
+            Some("dense_batch_gguf_q8_half_control")
+        }
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn verifier_method(geometry: DenseGeometry, rows: usize) -> Option<DenseBatchMethod> {
+    use crate::ggml::Codec;
+    let crate::package::WeightFormat::Gguf {
+        codec: codec @ (Codec::F16 | Codec::F32 | Codec::Q8_0),
+        semantics: crate::package::gguf::qwen::Semantics::Plain,
+    } = geometry.format()
+    else {
+        return None;
+    };
+    if !(2..=3).contains(&rows) || !geometry.input().is_multiple_of(RAW_SPLITS) {
+        None
+    } else if codec != Codec::Q8_0 && geometry.output() <= 4 {
+        Some(DenseBatchMethod::RawSplit)
+    } else {
+        Some(DenseBatchMethod::Pair)
+    }
+}
+
+// Vector strides must cover the row: 16 lanes need widths divisible by 256.
+fn pair_lanes(input: usize) -> usize {
+    if input.is_multiple_of(256) { 16 } else { 8 }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DenseBatchMethod {
     Matvec,
     MultiVector,
     Matmul,
+    Pair,
+    RawSplit,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,12 +139,12 @@ impl DenseBatchPlan {
     pub fn new(geometry: DenseGeometry, rows: usize) -> Result<Self> {
         ensure!(
             (MIN_ROWS..=MAX_ROWS).contains(&rows),
-            "dense batch supports 1 through 4096 rows"
+            "dense batch supports 1 through {MAX_ROWS} rows"
         );
         let input = geometry.input();
         let output = geometry.output();
         ensure!(
-            geometry.format() != WeightFormat::Bf16 || output > 1,
+            geometry.wire() != DenseWire::Bf16 || output > 1,
             "raw BF16 scalar-output GEMV is not supported by the batch kernel"
         );
         ensure!(
@@ -66,9 +171,10 @@ impl DenseBatchPlan {
         } else {
             10
         };
-        let method = if rows == 1 {
+        let raw = geometry.wire().is_raw();
+        let method = if rows == 1 || (raw && output == 1) {
             DenseBatchMethod::Matvec
-        } else if geometry.format() == WeightFormat::Bf16 {
+        } else if raw {
             DenseBatchMethod::Matmul
         } else if (3..=12).contains(&rows) {
             DenseBatchMethod::MultiVector
@@ -80,7 +186,7 @@ impl DenseBatchPlan {
         let mut partitions = 1;
         // The reference SIMD matmul uses split-K for small output grids. Its
         // partition count is independent of the matrix-fragment tile size.
-        if geometry.format() == WeightFormat::Bf16
+        if raw
             && method == DenseBatchMethod::Matmul
             && rows
                 .div_ceil(16)
@@ -99,6 +205,11 @@ impl DenseBatchPlan {
                 .checked_next_power_of_two()
                 .context("split-K partition overflow")?
                 .clamp(2, 32);
+            if matches!(geometry.wire(), DenseWire::F16 | DenseWire::F32) {
+                while partitions > input / 16 {
+                    partitions /= 2;
+                }
+            }
         }
         let partition_width = (input / 16 / partitions) * 16;
         ensure!(
@@ -117,6 +228,23 @@ impl DenseBatchPlan {
             partition_width,
             method,
         })
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    /// Narrow verification rows share each weight load, while wider and
+    /// unsupported geometries retain the prefill plan.
+    pub fn verifier(geometry: DenseGeometry, rows: usize) -> Result<Self> {
+        let mut plan = Self::new(geometry, rows)?;
+        if let Some(method) = verifier_method(geometry, rows) {
+            plan.method = method;
+            plan.partitions = if method == DenseBatchMethod::RawSplit {
+                RAW_SPLITS
+            } else {
+                1
+            };
+            plan.partition_width = plan.input / plan.partitions;
+        }
+        Ok(plan)
     }
 
     pub fn input_bytes(self) -> usize {
@@ -142,6 +270,13 @@ impl DenseBatchPlan {
         }
     }
     fn grid_threads(self) -> Result<usize> {
+        match self.method {
+            DenseBatchMethod::Pair => {
+                return Ok(self.output.div_ceil(32 / pair_lanes(self.input) * 2) * 64);
+            }
+            DenseBatchMethod::RawSplit => return Ok(self.partitions * 32),
+            _ => {}
+        }
         if self.method != DenseBatchMethod::Matmul {
             return self
                 .output
@@ -180,12 +315,19 @@ impl DenseBatchPlan {
 
 #[cfg(target_os = "macos")]
 mod gpu {
-    use super::{DenseBatchMethod, DenseBatchPlan, DenseGeometry, METAL_SOURCE};
+    use super::{
+        DenseBatchMethod, DenseBatchPlan, DenseGeometry, DenseWire, METAL_SOURCE,
+        gguf_half_control_name, gguf_hc_injection, gguf_vector_addresses_aligned,
+        native_hc_injection, pair_lanes, verifier_method,
+    };
     use crate::kquant::{DenseMatvec, DeviceMatrix};
     use crate::metal::{Batch, Binding, Buffer, Metal, Pipeline};
-    use crate::package::{DirectWeight, WeightFormat};
+    use crate::package::DirectWeight;
+    #[cfg(test)]
+    use crate::package::WeightFormat;
     use anyhow::{Context, Result, ensure};
     use half::bf16;
+    use std::cell::Cell;
 
     /// One packed direct matrix and its reusable batched projection pipelines.
     pub struct DenseBatch {
@@ -193,21 +335,39 @@ mod gpu {
         geometry: DenseGeometry,
         weight: DeviceMatrix,
         project: Pipeline,
+        gguf_half_control: Option<Pipeline>,
+        gguf_half_vector: Option<Pipeline>,
         matvec: Pipeline,
         multi_vector: Option<Pipeline>,
         sum: Pipeline,
+        pair: Option<Pipeline>,
+        triple: Option<Pipeline>,
+        dual: Option<[Pipeline; 2]>,
+        router: Option<[Pipeline; 2]>,
     }
 
     /// Partition storage shared by sequential projections on one stream.
     pub struct DenseBatchScratch {
         partials: Buffer,
+        verifier: Cell<bool>,
     }
 
     impl DenseBatchScratch {
         pub fn new(metal: &Metal, bytes: usize) -> Result<Self> {
             Ok(Self {
                 partials: metal.shared_buffer(bytes.max(4))?,
+                verifier: Cell::new(false),
             })
+        }
+
+        /// Select narrow verification plans for later projections using this
+        /// workspace, or keep the prefill plans while `verifier` is false.
+        pub(crate) fn set_verifier(&self, verifier: bool) {
+            self.verifier.set(verifier);
+        }
+
+        pub(crate) fn verifier(&self) -> bool {
+            self.verifier.get()
         }
 
         pub fn byte_len(&self) -> usize {
@@ -228,25 +388,102 @@ mod gpu {
         pub(crate) fn from_matrix(weight: DeviceMatrix) -> Result<Self> {
             let metal = weight.metal();
             let geometry = weight.geometry();
-            let function = match geometry.format() {
-                WeightFormat::Bf16 => "dense_batch_bf16",
-                WeightFormat::Q6K => "dense_batch_q6_k",
-                WeightFormat::Q8_0 => "dense_batch_q8_0",
+            let function = if gguf_hc_injection(geometry) {
+                "dense_batch_gguf_hc_inject"
+            } else if native_hc_injection(geometry) {
+                "dense_batch_native_hc_inject"
+            } else {
+                match geometry.wire() {
+                    DenseWire::Bf16 => "dense_batch_bf16",
+                    DenseWire::F16 => "dense_batch_f16",
+                    DenseWire::F32 => "dense_batch_f32",
+                    DenseWire::Q6K => "dense_batch_q6_k",
+                    DenseWire::Q8_0 => "dense_batch_q8_0",
+                }
             };
             let source = format!("{}\n{}", crate::kquant::METAL_SOURCE, METAL_SOURCE);
             let project = metal.compile_msl_strict(&source, function)?;
+            let gguf_half_control = gguf_half_control_name(geometry)
+                .map(|name| metal.compile_msl_strict(&source, name))
+                .transpose()?;
+            let gguf_half_vector = gguf_half_control_name(geometry)
+                .map(|name| metal.compile_msl_strict(&source, &format!("{name}_vector")))
+                .transpose()?;
             let sum = metal.compile_msl_strict(&source, "dense_batch_split_sum")?;
-            let (matvec_name, multi_name) = match geometry.format() {
-                WeightFormat::Bf16 => ("dense_batch_qmv_bf16", None),
-                WeightFormat::Q6K => ("dense_batch_qmv_q6_k", Some("dense_batch_ext_q6_k")),
-                WeightFormat::Q8_0 => ("dense_batch_qmv_q8_0", Some("dense_batch_ext_q8_0")),
+            let (matvec_name, multi_name) = match geometry.wire() {
+                DenseWire::Bf16 => ("dense_batch_qmv_bf16", None),
+                DenseWire::F16 => ("dense_batch_qmv_f16", None),
+                DenseWire::F32 => ("dense_batch_qmv_f32", None),
+                DenseWire::Q6K => ("dense_batch_qmv_q6_k", Some("dense_batch_ext_q6_k")),
+                DenseWire::Q8_0 => ("dense_batch_qmv_q8_0", Some("dense_batch_ext_q8_0")),
             };
+            let row_kernel = |rows: &str| match (verifier_method(geometry, 2), geometry.wire()) {
+                (Some(DenseBatchMethod::Pair), DenseWire::Q8_0) => {
+                    let lanes = pair_lanes(geometry.input());
+                    Some(format!("dense_{rows}_q8_0_x{lanes}"))
+                }
+                (Some(DenseBatchMethod::Pair), DenseWire::F16) => {
+                    Some(format!("dense_{rows}_f16_x16"))
+                }
+                (Some(DenseBatchMethod::Pair), DenseWire::F32) => {
+                    Some(format!("dense_{rows}_f32_x16"))
+                }
+                (Some(DenseBatchMethod::RawSplit), DenseWire::F16) => {
+                    Some("dense_batch_split_f16".to_owned())
+                }
+                (Some(DenseBatchMethod::RawSplit), DenseWire::F32) => {
+                    Some("dense_batch_split_f32".to_owned())
+                }
+                _ => None,
+            };
+            let pair = row_kernel("pair")
+                .map(|name| metal.compile_msl_strict(&source, &name))
+                .transpose()?;
+            let triple = row_kernel("triple")
+                .map(|name| metal.compile_msl_strict(&source, &name))
+                .transpose()?;
+            let dual_codec = match (verifier_method(geometry, 2), geometry.wire()) {
+                (Some(DenseBatchMethod::Pair), DenseWire::Q8_0)
+                    if pair_lanes(geometry.input()) == 16 =>
+                {
+                    Some("q8_0")
+                }
+                (Some(DenseBatchMethod::Pair), DenseWire::F32)
+                    if pair_lanes(geometry.input()) == 16 =>
+                {
+                    Some("f32")
+                }
+                _ => None,
+            };
+            let dual = dual_codec
+                .map(|codec| -> Result<_> {
+                    Ok([
+                        metal.compile_msl_strict(&source, &format!("dense_dual2_{codec}"))?,
+                        metal.compile_msl_strict(&source, &format!("dense_dual3_{codec}"))?,
+                    ])
+                })
+                .transpose()?;
+            let router = (geometry.wire() == DenseWire::F32
+                && (geometry.output(), geometry.input()) == (512, 2560))
+                .then(|| -> Result<_> {
+                    Ok([
+                        metal.compile_msl_strict(&source, "dense_router2_f32")?,
+                        metal.compile_msl_strict(&source, "dense_router3_f32")?,
+                    ])
+                })
+                .transpose()?;
             let matvec = metal.compile_msl_strict(&source, matvec_name)?;
             let multi_vector = multi_name
                 .map(|name| metal.compile_msl_strict(&source, name))
                 .transpose()?;
             ensure!(
-                project.max_threads_per_threadgroup() >= 128,
+                project.max_threads_per_threadgroup() >= 128
+                    && gguf_half_control
+                        .as_ref()
+                        .is_none_or(|pipeline| pipeline.max_threads_per_threadgroup() >= 128)
+                    && gguf_half_vector
+                        .as_ref()
+                        .is_none_or(|pipeline| pipeline.max_threads_per_threadgroup() >= 128),
                 "dense batch requires 128-thread groups"
             );
             ensure!(
@@ -265,14 +502,195 @@ mod gpu {
                 geometry,
                 weight,
                 project,
+                gguf_half_control,
+                gguf_half_vector,
                 matvec,
                 multi_vector,
                 sum,
+                pair,
+                triple,
+                dual,
+                router,
             })
+        }
+
+        pub(crate) fn weight_binding(&self) -> Binding<'_> {
+            self.weight.binding()
         }
 
         pub fn geometry(&self) -> DenseGeometry {
             self.geometry
+        }
+
+        /// Project verifier rows through this matrix and `other` in one pass,
+        /// or return false without encoding anything when the pair needs
+        /// separate plans.
+        ///
+        /// # Safety
+        /// The row geometry and aliasing requirements of `encode_rows` apply
+        /// to both outputs.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) unsafe fn encode_dual_verifier(
+            &self,
+            other: &Self,
+            batch: &mut Batch,
+            input: &Buffer,
+            output: &Buffer,
+            other_output: &Buffer,
+            rows: usize,
+            scratch: &DenseBatchScratch,
+        ) -> Result<bool> {
+            let plan = self.verifier_plan(input, rows)?;
+            let Some(dual) = self.dual.as_ref().filter(|_| {
+                scratch.verifier.get()
+                    && plan.method == DenseBatchMethod::Pair
+                    && self.geometry == other.geometry
+            }) else {
+                return Ok(false);
+            };
+            ensure!(
+                input.byte_len() >= plan.input_bytes()
+                    && output.byte_len() >= plan.output_bytes()
+                    && other_output.byte_len() >= plan.output_bytes(),
+                "dense dual extents are too small"
+            );
+            let dimensions = plan.dimensions()?;
+            // SAFETY: Validated extents cover both matrices and both outputs.
+            unsafe {
+                batch.dispatch_1d_with_inline(
+                    &dual[rows - 2],
+                    &[
+                        self.weight.binding(),
+                        Binding {
+                            buffer: input,
+                            offset: 0,
+                        },
+                        Binding {
+                            buffer: output,
+                            offset: 0,
+                        },
+                        other.weight.binding(),
+                        Binding {
+                            buffer: other_output,
+                            offset: 0,
+                        },
+                    ],
+                    &[&dimensions],
+                    plan.grid_threads()?,
+                    64,
+                )?;
+            }
+            Ok(true)
+        }
+
+        /// Project verifier rows and the one-row `scalar` matrix in one pass,
+        /// or return false without encoding anything when they need separate
+        /// plans.
+        ///
+        /// # Safety
+        /// The row geometry and aliasing requirements of `encode_rows` apply
+        /// to both outputs.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) unsafe fn encode_router_verifier(
+            &self,
+            scalar: &Self,
+            batch: &mut Batch,
+            input: &Buffer,
+            output: &Buffer,
+            scalar_output: &Buffer,
+            rows: usize,
+            dense: &DenseBatchScratch,
+        ) -> Result<bool> {
+            let plan = self.verifier_plan(input, rows)?;
+            let Some(router) = self.router.as_ref().filter(|_| {
+                dense.verifier.get()
+                    && plan.method == DenseBatchMethod::Pair
+                    && scalar.geometry.input() == self.geometry.input()
+                    && scalar.geometry.output() == 1
+                    && scalar.geometry.wire() == DenseWire::F32
+            }) else {
+                return Ok(false);
+            };
+            ensure!(
+                input.byte_len() >= plan.input_bytes()
+                    && output.byte_len() >= plan.output_bytes()
+                    && scalar_output.byte_len() >= rows * 2,
+                "dense router extents are too small"
+            );
+            let dimensions = plan.dimensions()?;
+            // SAFETY: One extra output row addresses only the scalar matrix.
+            unsafe {
+                batch.dispatch_1d_with_inline(
+                    &router[rows - 2],
+                    &[
+                        self.weight.binding(),
+                        Binding {
+                            buffer: input,
+                            offset: 0,
+                        },
+                        Binding {
+                            buffer: output,
+                            offset: 0,
+                        },
+                        scalar.weight.binding(),
+                        Binding {
+                            buffer: scalar_output,
+                            offset: 0,
+                        },
+                    ],
+                    &[&dimensions],
+                    (self.geometry.output() + 1).div_ceil(4) * 64,
+                    64,
+                )?;
+            }
+            Ok(true)
+        }
+
+        // Vector loads need aligned spans; unaligned bindings keep the prefill plan.
+        fn verifier_plan(&self, input: &Buffer, rows: usize) -> Result<DenseBatchPlan> {
+            let plan = DenseBatchPlan::verifier(self.geometry, rows)?;
+            if !self.geometry.wire().is_raw() || plan.method == DenseBatchMethod::Matmul {
+                return Ok(plan);
+            }
+            let weight = self.weight.binding();
+            let aligned = input.gpu_address(0, plan.input_bytes())?.is_multiple_of(8)
+                && weight
+                    .buffer
+                    .gpu_address(weight.offset, self.geometry.matrix_bytes())?
+                    .is_multiple_of(8);
+            if aligned {
+                Ok(plan)
+            } else {
+                DenseBatchPlan::new(self.geometry, rows)
+            }
+        }
+
+        fn matmul_pipeline(
+            &self,
+            plan: DenseBatchPlan,
+            weight: Binding<'_>,
+            input: Binding<'_>,
+        ) -> Result<&Pipeline> {
+            let Some(scalar) = self.gguf_half_control.as_ref().filter(|_| plan.rows >= 64) else {
+                return Ok(&self.project);
+            };
+            let Some(vector) = self.gguf_half_vector.as_ref() else {
+                return Ok(scalar);
+            };
+            // Binding offsets are byte offsets without an alignment promise, so
+            // both complete spans are validated before choosing scalar or
+            // vector loads.
+            let input_address = input.buffer.gpu_address(input.offset, plan.input_bytes())?;
+            let weight_address = weight
+                .buffer
+                .gpu_address(weight.offset, self.geometry.matrix_bytes())?;
+            Ok(
+                if gguf_vector_addresses_aligned(self.geometry, input_address, weight_address) {
+                    vector
+                } else {
+                    scalar
+                },
+            )
         }
 
         #[cfg(test)]
@@ -286,7 +704,7 @@ mod gpu {
             scratch: &DenseBatchScratch,
         ) -> Result<()> {
             ensure!(
-                self.geometry.format() != WeightFormat::Bf16,
+                !self.geometry.wire().is_raw(),
                 "comparison requires a quantized matrix"
             );
             ensure!(
@@ -347,7 +765,11 @@ mod gpu {
             rows: usize,
             scratch: &DenseBatchScratch,
         ) -> Result<()> {
-            let plan = DenseBatchPlan::new(self.geometry, rows)?;
+            let plan = if scratch.verifier.get() {
+                self.verifier_plan(input, rows)?
+            } else {
+                DenseBatchPlan::new(self.geometry, rows)?
+            };
             // SAFETY: The selected plan preserves the caller's row and aliasing contract.
             unsafe { self.encode_plan(batch, input, output, plan, scratch) }
         }
@@ -390,8 +812,22 @@ mod gpu {
                 },
             ];
             let (pipeline, threads) = match plan.method {
-                DenseBatchMethod::Matmul => (&self.project, 128),
+                DenseBatchMethod::Matmul => {
+                    (self.matmul_pipeline(plan, bindings[0], bindings[1])?, 128)
+                }
                 DenseBatchMethod::Matvec => (&self.matvec, 64),
+                DenseBatchMethod::Pair => (
+                    if plan.rows == 2 {
+                        self.pair.as_ref()
+                    } else {
+                        self.triple.as_ref()
+                    }
+                    .context("missing verifier row kernel")?,
+                    64,
+                ),
+                DenseBatchMethod::RawSplit => {
+                    (self.pair.as_ref().context("missing pair kernel")?, 32)
+                }
                 DenseBatchMethod::MultiVector => (
                     self.multi_vector
                         .as_ref()
@@ -464,7 +900,15 @@ mod gpu {
     }
 
     #[cfg(test)]
+    mod half_control_tests;
+    #[cfg(test)]
+    mod hc_injection_tests;
+    #[cfg(test)]
     mod projection_tests;
+    #[cfg(test)]
+    mod vector_staging_tests;
+    #[cfg(test)]
+    mod verifier_tests;
 
     #[cfg(test)]
     mod sharing_tests {
@@ -580,13 +1024,14 @@ pub use gpu::{DenseBatch, DenseBatchScratch};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::package::DirectWeight;
+    use crate::package::{DirectWeight, WeightFormat};
 
     fn geometry(format: WeightFormat, n: usize, k: usize) -> DenseGeometry {
         let row = match format {
             WeightFormat::Bf16 => k * 2,
             WeightFormat::Q6K => k / 256 * 210,
             WeightFormat::Q8_0 => k / 32 * 34,
+            WeightFormat::Gguf { codec, .. } => codec.row_bytes(k).unwrap(),
         };
         DenseGeometry::from_weight(&DirectWeight {
             role: "synthetic".into(),
@@ -612,6 +1057,37 @@ mod tests {
                 .max_by_key(|&(_, bytes)| bytes)
                 .unwrap();
             assert_eq!((peak_rows, maximum), (1024, 4_194_304));
+        }
+    }
+
+    #[test]
+    fn wide_dense_plans_keep_uint_extents_and_peak_scratch() {
+        let router = geometry(WeightFormat::Bf16, 512, 2560);
+        let (peak_rows, bytes) = (1..=8192)
+            .map(|rows| {
+                (
+                    rows,
+                    DenseBatchPlan::new(router, rows).unwrap().scratch_bytes(),
+                )
+            })
+            .max_by_key(|&(_, bytes)| bytes)
+            .unwrap();
+        assert_eq!((peak_rows, bytes), (1024, 4_194_304));
+        for (format, output, input) in [
+            (WeightFormat::Q6K, 12288, 2560),
+            (WeightFormat::Q6K, 10240, 2560),
+            (WeightFormat::Q6K, 6144, 2560),
+            (WeightFormat::Q8_0, 2560, 6144),
+            (WeightFormat::Bf16, 512, 2560),
+        ] {
+            let plan = DenseBatchPlan::new(geometry(format, output, input), 8192).unwrap();
+            assert_eq!(plan.method(), DenseBatchMethod::Matmul);
+            assert_eq!(plan.partitions(), 1);
+            assert_eq!(plan.scratch_bytes(), 4);
+            assert!(plan.input_bytes() <= u32::MAX as usize);
+            assert!(plan.output_bytes() <= u32::MAX as usize);
+            assert!(plan.grid_threads().unwrap() <= u32::MAX as usize);
+            assert_eq!(plan.dimensions().unwrap().len(), 20);
         }
     }
 
@@ -676,7 +1152,7 @@ mod tests {
                 assert_eq!(p.scratch_bytes(), 4);
                 assert_eq!(p.output_bytes(), rows * 4 * 2);
             }
-            for rows in [0, 4097, usize::MAX] {
+            for rows in [0, MAX_ROWS + 1, usize::MAX] {
                 assert!(DenseBatchPlan::new(g, rows).is_err());
             }
         }
@@ -708,3 +1184,13 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod gguf_tests;
+
+#[cfg(test)]
+mod half_control_tests;
+#[cfg(test)]
+mod hc_injection_tests;
+#[cfg(test)]
+mod vector_staging_tests;

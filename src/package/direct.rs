@@ -23,6 +23,37 @@ pub enum WeightFormat {
     Bf16,
     Q6K,
     Q8_0,
+    Gguf {
+        codec: crate::ggml::Codec,
+        semantics: super::gguf::qwen::Semantics,
+    },
+}
+
+impl WeightFormat {
+    /// Dense matrix storage: `native` in a native package, or any plain GGUF
+    /// codec, since each package holds formats of its own kind only.
+    pub(crate) fn is_dense_storage(self, native: WeightFormat) -> bool {
+        self == native
+            || matches!(
+                self,
+                Self::Gguf {
+                    semantics: super::gguf::qwen::Semantics::Plain,
+                    ..
+                }
+            )
+    }
+
+    /// Quantized dense projections: native Q6_K or plain GGUF Q8_0.
+    pub(crate) fn is_quantized_projection(self) -> bool {
+        matches!(
+            self,
+            Self::Q6K
+                | Self::Gguf {
+                    codec: crate::ggml::Codec::Q8_0,
+                    semantics: super::gguf::qwen::Semantics::Plain,
+                }
+        )
+    }
 }
 
 /// A parameter in its package format; quantized matrices stay packed.
@@ -32,6 +63,53 @@ pub struct DirectWeight {
     /// Logical dimensions. Raw tensors retain their declared storage axis order.
     pub shape: Vec<usize>,
     pub bytes: Vec<u8>,
+}
+
+/// A small parameter as kernels read it: native BF16 words, or a raw GGUF
+/// tensor decoded to F32 values.
+pub(crate) struct SmallParameter {
+    pub bytes: Vec<u8>,
+    pub values: Vec<f32>,
+    /// The bytes hold F32 values from a GGUF file, in which case norms use the
+    /// gamma convention; native BF16 norms store deltas applied as 1 + delta.
+    pub f32: bool,
+}
+
+impl DirectWeight {
+    /// Accept native BF16 storage, or GGUF F32, F16 or BF16 storage with the
+    /// expected semantics, provided every value is finite.
+    pub(crate) fn small_parameter(
+        &self,
+        shape: &[usize],
+        semantics: super::gguf::qwen::Semantics,
+    ) -> Result<SmallParameter> {
+        use crate::ggml::Codec;
+        ensure!(self.shape == shape, "{} geometry differs", self.role);
+        let (codec, f32) = match self.format {
+            WeightFormat::Bf16 => (Codec::Bf16, false),
+            WeightFormat::Gguf {
+                codec: codec @ (Codec::F32 | Codec::F16 | Codec::Bf16),
+                semantics: actual,
+            } if actual == semantics => (codec, true),
+            _ => anyhow::bail!(
+                "{} requires native BF16 or GGUF storage with {semantics:?} semantics",
+                self.role
+            ),
+        };
+        let mut values = vec![0.0; shape.iter().product()];
+        codec
+            .decode(&self.bytes, &mut values)
+            .with_context(|| self.role.clone())?;
+        let bytes = if f32 {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect()
+        } else {
+            self.bytes.clone()
+        };
+        Ok(SmallParameter { bytes, values, f32 })
+    }
 }
 
 /// Validated package geometry for one direct parameter, without its payload.
@@ -71,6 +149,22 @@ impl Package {
     /// Inspect every direct parameter through shard headers only. The result
     /// includes the packed matrix bytes actually loaded by `direct_weight`.
     pub fn direct_headers(&self) -> Result<Vec<DirectHeader>> {
+        if let Some(model) = self.gguf_model() {
+            return Ok(model
+                .parameters
+                .iter()
+                .map(|(name, parameter)| DirectHeader {
+                    module_path: name.clone(),
+                    role: parameter.role.clone(),
+                    format: WeightFormat::Gguf {
+                        codec: parameter.codec,
+                        semantics: parameter.semantics,
+                    },
+                    shape: parameter.shape.clone(),
+                    bytes: parameter.bytes(),
+                })
+                .collect());
+        }
         let mut shards: BTreeMap<&str, (Value, u64, u64)> = BTreeMap::new();
         let mut result = Vec::with_capacity(self.direct.len());
         for entry in self.direct.values() {
@@ -85,6 +179,22 @@ impl Package {
     }
 
     pub fn direct_weight(&self, module_path: &str) -> Result<DirectWeight> {
+        if let Some(model) = self.gguf_model() {
+            let parameter = model
+                .parameters
+                .get(module_path)
+                .or_else(|| model.prediction_parameters.get(module_path))
+                .with_context(|| format!("no declared GGUF parameter {module_path}"))?;
+            return Ok(DirectWeight {
+                role: parameter.role.clone(),
+                format: WeightFormat::Gguf {
+                    codec: parameter.codec,
+                    semantics: parameter.semantics,
+                },
+                shape: parameter.shape.clone(),
+                bytes: parameter.read()?,
+            });
+        }
         let entry = self
             .direct
             .get(module_path)
@@ -220,13 +330,94 @@ fn array_geometry(format: WeightFormat, array: &ArrayHeader) -> Result<(Vec<usiz
             let input = checked_mul(array.shape[1] / block_bytes, block_weights)?;
             Ok((vec![array.shape[0], input], elements))
         }
+        WeightFormat::Gguf { .. } => {
+            anyhow::bail!("GGUF parameters require their original tensor source")
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ggml::Codec;
+    use crate::package::gguf::qwen::Semantics;
+    use half::{bf16, f16};
     use std::io::Write;
+
+    #[test]
+    fn small_parameters_keep_native_bits_and_decode_gguf_to_f32() -> Result<()> {
+        let native = DirectWeight {
+            role: "native norm".into(),
+            format: WeightFormat::Bf16,
+            shape: vec![4],
+            bytes: bf16::from_f32(0.25).to_le_bytes().repeat(4),
+        };
+        let parameter = native.small_parameter(&[4], Semantics::Gamma)?;
+        assert_eq!(
+            (parameter.bytes, parameter.f32),
+            (native.bytes.clone(), false)
+        );
+        assert_eq!(parameter.values, [0.25; 4]);
+        for (codec, bytes, expected) in [
+            (Codec::F32, 1.5f32.to_le_bytes().to_vec(), 1.5),
+            (
+                Codec::F16,
+                f16::from_f32(1.0 + 1.0 / 1024.0).to_le_bytes().to_vec(),
+                1.0 + 1.0 / 1024.0,
+            ),
+            (
+                Codec::Bf16,
+                bf16::from_f32(1.125).to_le_bytes().to_vec(),
+                1.125,
+            ),
+        ] {
+            let gguf = DirectWeight {
+                role: "GGUF gamma".into(),
+                format: WeightFormat::Gguf {
+                    codec,
+                    semantics: Semantics::Gamma,
+                },
+                shape: vec![4],
+                bytes: bytes.repeat(4),
+            };
+            let parameter = gguf.small_parameter(&[4], Semantics::Gamma)?;
+            assert!(parameter.f32);
+            assert_eq!(parameter.bytes, f32::to_le_bytes(expected).repeat(4));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn small_parameters_reject_other_semantics_shapes_and_nonfinite_values() {
+        let mut weight = DirectWeight {
+            role: "GGUF gamma".into(),
+            format: WeightFormat::Gguf {
+                codec: Codec::F32,
+                semantics: Semantics::Plain,
+            },
+            shape: vec![4],
+            bytes: 1.0f32.to_le_bytes().repeat(4),
+        };
+        assert!(weight.small_parameter(&[4], Semantics::Gamma).is_err());
+        weight.format = WeightFormat::Gguf {
+            codec: Codec::Q8_0,
+            semantics: Semantics::Gamma,
+        };
+        assert!(weight.small_parameter(&[4], Semantics::Gamma).is_err());
+        weight.format = WeightFormat::Gguf {
+            codec: Codec::F32,
+            semantics: Semantics::Gamma,
+        };
+        assert!(weight.small_parameter(&[2, 2], Semantics::Gamma).is_err());
+        weight.bytes[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        let error = weight
+            .small_parameter(&[4], Semantics::Gamma)
+            .err()
+            .expect("nonfinite value accepted");
+        assert!(format!("{error:#}").contains("GGUF gamma"));
+        weight.format = WeightFormat::Q6K;
+        assert!(weight.small_parameter(&[4], Semantics::Gamma).is_err());
+    }
 
     #[test]
     fn packed_shape_resolves_to_logical_matrix_without_dequantizing() {
@@ -299,6 +490,7 @@ mod tests {
             architecture: Value::Null,
             tokenizer: Value::Null,
             ple_provider: None,
+            gguf: None,
         };
         let headers = package.direct_headers().unwrap();
         assert_eq!(headers.len(), 1);

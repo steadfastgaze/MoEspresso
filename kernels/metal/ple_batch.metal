@@ -3,6 +3,21 @@
 // BF16 reduction order follows the retained MLX gate-dot implementation;
 // see THIRD-PARTY-NOTICES for the source license.
 
+#ifdef PLE_GGUF_NORMS
+typedef float ple_norm_t;
+inline float ple_scale(float weight) { return weight; }
+#else
+typedef ushort ple_norm_t;
+inline float ple_scale(ushort weight) { return 1.0f + hcb_float(weight); }
+#endif
+#ifdef PLE_F32_CONV
+typedef float ple_conv_t;
+inline float ple_conv_value(float weight) { return weight; }
+#else
+typedef ushort ple_conv_t;
+inline float ple_conv_value(ushort weight) { return hcb_float(weight); }
+#endif
+
 kernel void ple_batch_gate_dot(
     const device bfloat* key [[buffer(0)]],
     const device bfloat* query [[buffer(1)]],
@@ -59,7 +74,7 @@ kernel void ple_batch_flat(
 kernel void ple_batch_conv(
     const device ushort* previous [[buffer(0)]],
     const device ushort* normalized [[buffer(1)]],
-    const device ushort* weight [[buffer(2)]],
+    const device ple_conv_t* weight [[buffer(2)]],
     const device ushort* flat [[buffer(3)]],
     device ushort* convolved [[buffer(4)]],
     device ushort* output [[buffer(5)]],
@@ -82,7 +97,7 @@ kernel void ple_batch_conv(
         ushort source = position < 9u
             ? previous[position * 10240u + channel]
             : normalized[(position - 9u) * 10240u + channel];
-        volatile float product = hcb_float(source) * hcb_float(weight[channel * 4u + tap]);
+        volatile float product = hcb_float(source) * ple_conv_value(weight[channel * 4u + tap]);
         accumulator += product;
     }
     ushort preactivation = hcb_word(accumulator);
@@ -97,7 +112,7 @@ kernel void ple_batch_conv(
 kernel void ple_decode_conv_residual(
     const device ushort* previous [[buffer(0)]],
     const device ushort* normalized [[buffer(1)]],
-    const device ushort* weight [[buffer(2)]],
+    const device ple_conv_t* weight [[buffer(2)]],
     const device ushort* flat [[buffer(3)]],
     const device ushort* residual [[buffer(4)]],
     device ushort* output [[buffer(5)]],
@@ -110,7 +125,7 @@ kernel void ple_decode_conv_residual(
         ushort source = tap < 3u
             ? previous[tap * 3u * 10240u + channel]
             : normalized[channel];
-        volatile float product = hcb_float(source) * hcb_float(weight[channel * 4u + tap]);
+        volatile float product = hcb_float(source) * ple_conv_value(weight[channel * 4u + tap]);
         accumulator += product;
     }
     ushort preactivation = hcb_word(accumulator);
@@ -130,9 +145,9 @@ kernel void ple_prefill_fused_gate(
     const device ushort* residual [[buffer(0)]],
     const device ushort* key [[buffer(1)]],
     const device ushort* value [[buffer(2)]],
-    const device ushort* norm_key [[buffer(3)]],
-    const device ushort* norm_query [[buffer(4)]],
-    const device ushort* norm_conv [[buffer(5)]],
+    const device ple_norm_t* norm_key [[buffer(3)]],
+    const device ple_norm_t* norm_query [[buffer(4)]],
+    const device ple_norm_t* norm_conv [[buffer(5)]],
     device ushort* gated [[buffer(6)]],
     device ushort* normed [[buffer(7)]],
     const constant float* epsilon [[buffer(8)]],
@@ -178,9 +193,9 @@ kernel void ple_prefill_fused_gate(
         float dot = 0.0f;
         for (uint d = tid; d < 2560u; d += 256u) {
             float k = hcb_float(key[base + d]) * inverse_key
-                * (1.0f + hcb_float(norm_key[weight_base + d]));
+                * ple_scale(norm_key[weight_base + d]);
             float q = hcb_float(residual[base + d]) * inverse_query
-                * (1.0f + hcb_float(norm_query[weight_base + d]));
+                * ple_scale(norm_query[weight_base + d]);
             dot += k * q;
         }
         dot = simd_sum(dot);
@@ -216,7 +231,7 @@ kernel void ple_prefill_fused_gate(
         for (uint d = tid; d < 2560u; d += 256u) {
             float v = gain * hcb_float(value[token * 2560u + d]);
             normed[base + d] = hcb_word(v * inverse_gated
-                * (1.0f + hcb_float(norm_conv[weight_base + d])));
+                * ple_scale(norm_conv[weight_base + d]));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -229,7 +244,7 @@ kernel void ple_prefill_fused_conv_residual(
     const device ushort* gated [[buffer(1)]],
     const device ushort* normed [[buffer(2)]],
     device ushort* history [[buffer(3)]],
-    const device ushort* weight [[buffer(4)]],
+    const device ple_conv_t* weight [[buffer(4)]],
     device ushort* output [[buffer(5)]],
     constant uint& rows [[buffer(6)]],
     uint channel [[thread_position_in_grid]]
@@ -241,7 +256,7 @@ kernel void ple_prefill_fused_conv_residual(
         local_history[row] = hcb_float(history[row * 10240u + channel]);
     }
     for (uint tap = 0u; tap < 4u; ++tap) {
-        taps[tap] = hcb_float(weight[channel * 4u + tap]);
+        taps[tap] = ple_conv_value(weight[channel * 4u + tap]);
     }
     for (uint token = 0u; token < rows; ++token) {
         uint offset = token * 10240u + channel;

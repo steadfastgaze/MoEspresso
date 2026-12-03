@@ -5,6 +5,10 @@
 using namespace metal;
 
 inline float qa_bf16(ushort bits) { return as_type<float>(uint(bits) << 16); }
+inline float4 qa_bf16_pairs(uint2 words) {
+    return as_type<float4>(uint4(words.x << 16u, words.x & 0xffff0000u,
+        words.y << 16u, words.y & 0xffff0000u));
+}
 inline ushort qa_round(float value) {
     uint bits = as_type<uint>(value);
     return ushort((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
@@ -155,7 +159,7 @@ struct QsaPrefillShared {
     int key_positions[16];
 };
 
-template<bool indexed>
+template<bool indexed, bool vector_loads = false>
 inline void qsa_prefill_online_body(
     const device ushort* queries,
     const device ushort* gates,
@@ -201,6 +205,8 @@ inline void qsa_prefill_online_body(
     for (uint j = 0u; j < 16u; ++j)
         output[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     float maximum = -3.0e38f, denominator = 0.0f;
+    // Staged and score exceptions set the status once, after the last tile.
+    bool exceptional = false;
 
     for (uint first = 0u; first < n; first += key_tile) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -224,19 +230,43 @@ inline void qsa_prefill_online_body(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint key = tid >> 3u, segment = tid & 7u;
         const int slot = shared.key_positions[key];
-        for (uint word = 0u; word < 32u; ++word) {
-            const uint dimension = segment * 32u + word;
-            const uint source = indexed
-                ? (uint(max(slot, 0)) * 2u + kv_head) * D + dimension
-                : ((query * 2u + kv_head) * selected + uint(max(slot, 0))) * D + dimension;
-            const float k = slot >= 0 ? qa_bf16(gathered_keys[source]) : 0.0f;
-            const float v = slot >= 0 ? qa_bf16(gathered_values[source]) : 0.0f;
-            const half kh = (half)k, vh = (half)v;
-            if (!metal::isfinite(k) || !metal::isfinite(v)
-                || !metal::isfinite(float(kh)) || !metal::isfinite(float(vh)))
-                atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
-            staged_keys[key * D + dimension] = kh;
-            staged_values[key * D + dimension] = vh;
+        if constexpr (vector_loads) {
+            // A BF16 word and its half are both finite exactly when its
+            // magnitude is below 65520, where half rounding reaches infinity,
+            // and NaN fails the comparison.
+            for (uint word = 0u; word < 32u; word += 8u) {
+                const uint dimension = segment * 32u + word;
+                const uint source = (uint(max(slot, 0)) * 2u + kv_head) * D + dimension;
+                const uint4 key_bits = slot >= 0
+                    ? *((const device uint4*)(gathered_keys + source)) : uint4(0u);
+                const uint4 value_bits = slot >= 0
+                    ? *((const device uint4*)(gathered_values + source)) : uint4(0u);
+                // Each word holds two consecutive BF16 values, the first low.
+                const float4 k[2] = {qa_bf16_pairs(key_bits.xy), qa_bf16_pairs(key_bits.zw)};
+                const float4 v[2] = {qa_bf16_pairs(value_bits.xy), qa_bf16_pairs(value_bits.zw)};
+                for (uint half_word = 0u; half_word < 2u; ++half_word) {
+                    exceptional |= !all(metal::abs(k[half_word]) < 65520.0f)
+                        || !all(metal::abs(v[half_word]) < 65520.0f);
+                    const uint index = key * D + dimension + half_word * 4u;
+                    *((threadgroup half4*)(staged_keys + index)) = half4(k[half_word]);
+                    *((threadgroup half4*)(staged_values + index)) = half4(v[half_word]);
+                }
+            }
+        } else {
+            for (uint word = 0u; word < 32u; ++word) {
+                const uint dimension = segment * 32u + word;
+                const uint source = indexed
+                    ? (uint(max(slot, 0)) * 2u + kv_head) * D + dimension
+                    : ((query * 2u + kv_head) * selected + uint(max(slot, 0))) * D + dimension;
+                const float k = slot >= 0 ? qa_bf16(gathered_keys[source]) : 0.0f;
+                const float v = slot >= 0 ? qa_bf16(gathered_values[source]) : 0.0f;
+                const half kh = (half)k, vh = (half)v;
+                if (!metal::isfinite(k) || !metal::isfinite(v)
+                    || !metal::isfinite(float(kh)) || !metal::isfinite(float(vh)))
+                    atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+                staged_keys[key * D + dimension] = kh;
+                staged_values[key * D + dimension] = vh;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -268,7 +298,7 @@ inline void qsa_prefill_online_body(
             const float value = active[c]
                 ? shared.score_tile[row_tile][col >> 3u][local_row * 8u + (col & 7u)]
                 : -3.0e38f;
-            if (!metal::isfinite(value)) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
+            exceptional |= !metal::isfinite(value);
             probability[c] = value;
             tile_max = metal::max(tile_max, value);
         }
@@ -315,6 +345,7 @@ inline void qsa_prefill_online_body(
             simdgroup_multiply_accumulate(output[j], p1, v1, output[j]);
         }
     }
+    if (exceptional) atomic_fetch_or_explicit(status, 1u, memory_order_relaxed);
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float inverse = denominator > 0.0f ? 1.0f / denominator : 0.0f;
@@ -392,6 +423,30 @@ kernel void qsa_prefill_indexed_mm(
     ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup QsaPrefillShared shared;
     qsa_prefill_online_body<true>(queries, gates, gathered_keys, gathered_values,
+        valid, selected_count, attention, sigmoid, gated, status, rows,
+        group_index, tid, simd_group, lane, logical_ids, geometry, shared);
+}
+
+kernel void qsa_prefill_indexed_vec4_mm(
+    const device ushort* queries [[buffer(0)]],
+    const device ushort* gates [[buffer(1)]],
+    const device ushort* gathered_keys [[buffer(2)]],
+    const device ushort* gathered_values [[buffer(3)]],
+    const device uchar* valid [[buffer(4)]],
+    const device uint* selected_count [[buffer(5)]],
+    device ushort* attention [[buffer(6)]],
+    device ushort* sigmoid [[buffer(7)]],
+    device ushort* gated [[buffer(8)]],
+    device atomic_uint* status [[buffer(9)]],
+    const constant uint* rows [[buffer(10)]],
+    const device int* logical_ids [[buffer(11)]],
+    const constant uint* geometry [[buffer(12)]],
+    uint group_index [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort simd_group [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup QsaPrefillShared shared;
+    qsa_prefill_online_body<true, true>(queries, gates, gathered_keys, gathered_values,
         valid, selected_count, attention, sigmoid, gated, status, rows,
         group_index, tid, simd_group, lane, logical_ids, geometry, shared);
 }

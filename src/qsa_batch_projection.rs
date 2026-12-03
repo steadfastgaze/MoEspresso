@@ -8,7 +8,9 @@ mod gpu {
 
     use crate::dense_batch::{DenseBatch, DenseBatchScratch};
     use crate::metal::{Batch, Binding, Buffer, Metal, Pipeline};
-    use crate::package::{Package, WeightFormat};
+    use crate::package::Package;
+    use crate::package::gguf::qwen::Semantics;
+    use crate::qsa_projection::norm_source;
 
     const SOURCE: &str = include_str!("../kernels/metal/qsa_projection.metal");
 
@@ -136,12 +138,14 @@ mod gpu {
     /// Every projected input and norm is initialized with the declared geometry.
     /// All output extents cover `rows`; positions contains three i64 values per
     /// row. Inputs and outputs are disjoint and retained by the command owner.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn encode_preparation(
         batch: &mut Batch,
         factors: &Pipeline,
         project: &Pipeline,
         positions: &Buffer,
         norms: [&Buffer; 4],
+        norm_gamma: bool,
         out: &QsaBatchProjected,
         rows: usize,
     ) -> Result<()> {
@@ -151,10 +155,11 @@ mod gpu {
             "QSA position extent differs"
         );
         let [index_norm, query_norm, key_norm, epsilon] = norms;
+        let norm_bytes = if norm_gamma { 4 } else { 2 };
         ensure!(
-            index_norm.byte_len() >= 128 * 2
-                && query_norm.byte_len() >= 256 * 2
-                && key_norm.byte_len() >= 256 * 2
+            index_norm.byte_len() >= 128 * norm_bytes
+                && query_norm.byte_len() >= 256 * norm_bytes
+                && key_norm.byte_len() >= 256 * norm_bytes
                 && epsilon.byte_len() >= 4,
             "QSA normalization extent differs"
         );
@@ -200,6 +205,7 @@ mod gpu {
         query_norm: Buffer,
         key_norm: Buffer,
         epsilon: Buffer,
+        norm_gamma: bool,
         factors: Pipeline,
         project: Pipeline,
     }
@@ -220,7 +226,10 @@ mod gpu {
             let weights = source.shared_weights();
             let [index, query, key, value] = weights.matrices;
             let factors = metal.compile_msl_strict(SOURCE, "qsa_rope_factors_rows")?;
-            let project = metal.compile_msl_strict(SOURCE, "qsa_project_rope_rows")?;
+            let project = metal.compile_msl_strict(
+                &norm_source(SOURCE, weights.norm_gamma),
+                "qsa_project_rope_rows",
+            )?;
             ensure!(
                 factors.max_threads_per_threadgroup() >= 32
                     && project.max_threads_per_threadgroup() >= 32,
@@ -236,6 +245,7 @@ mod gpu {
                 query_norm: weights.query_norm,
                 key_norm: weights.key_norm,
                 epsilon: weights.epsilon,
+                norm_gamma: weights.norm_gamma,
                 factors,
                 project,
             })
@@ -250,30 +260,27 @@ mod gpu {
             let projection = |leaf, width| -> Result<DenseBatch> {
                 let weight = package.direct_weight(&format!("{prefix}.{leaf}"))?;
                 ensure!(
-                    weight.format == WeightFormat::Q6K && weight.shape == [width, 2560],
+                    weight.format.is_quantized_projection() && weight.shape == [width, 2560],
                     "QSA batch projection geometry differs"
                 );
                 DenseBatch::new(metal, &weight)
             };
-            let norm = |leaf, width| -> Result<Buffer> {
-                let weight = package.direct_weight(&format!("{prefix}.{leaf}"))?;
-                ensure!(
-                    weight.format == WeightFormat::Bf16 && weight.shape == [width],
-                    "QSA batch normalization geometry differs"
-                );
-                ensure!(
-                    weight
-                        .bytes
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .all(|v| bf16::from_bits(u16::from_le_bytes(*v)).is_finite()),
-                    "QSA batch norm contains nonfinite values"
-                );
-                upload(metal, &weight.bytes)
+            let norm = |leaf, width| -> Result<(Buffer, bool)> {
+                let norm = package
+                    .direct_weight(&format!("{prefix}.{leaf}"))?
+                    .small_parameter(&[width], Semantics::Gamma)?;
+                Ok((upload(metal, &norm.bytes)?, norm.f32))
             };
+            let (index_norm, norm_gamma) = norm("indexer.q_layernorm", 128)?;
+            let (query_norm, query_gamma) = norm("q_norm", 256)?;
+            let (key_norm, key_gamma) = norm("k_norm", 256)?;
+            ensure!(
+                norm_gamma == query_gamma && norm_gamma == key_gamma,
+                "QSA norm storage conventions differ"
+            );
             let factors = metal.compile_msl_strict(SOURCE, "qsa_rope_factors_rows")?;
-            let project = metal.compile_msl_strict(SOURCE, "qsa_project_rope_rows")?;
+            let project = metal
+                .compile_msl_strict(&norm_source(SOURCE, norm_gamma), "qsa_project_rope_rows")?;
             ensure!(
                 factors.max_threads_per_threadgroup() >= 32
                     && project.max_threads_per_threadgroup() >= 32,
@@ -285,9 +292,10 @@ mod gpu {
                 query: projection("q_proj", 12288)?,
                 key: projection("k_proj", 512)?,
                 value: projection("v_proj", 512)?,
-                index_norm: norm("indexer.q_layernorm", 128)?,
-                query_norm: norm("q_norm", 256)?,
-                key_norm: norm("k_norm", 256)?,
+                index_norm,
+                query_norm,
+                key_norm,
+                norm_gamma,
                 epsilon: upload(metal, &config.eps.to_le_bytes())?,
                 factors,
                 project,
@@ -309,7 +317,8 @@ mod gpu {
         ) -> Result<QsaBatchProjected> {
             ensure!(
                 (2..=crate::prefill_capacity::MAX_ROWS).contains(&rows),
-                "QSA batch requires 2 through 4096 rows"
+                "QSA batch requires 2 through {} rows",
+                crate::prefill_capacity::MAX_ROWS
             );
             ensure!(
                 start.checked_add(rows).is_some_and(|end| end <= 262144),
@@ -379,6 +388,7 @@ mod gpu {
                         &self.key_norm,
                         &self.epsilon,
                     ],
+                    self.norm_gamma,
                     out,
                     rows,
                 )?;
@@ -394,7 +404,8 @@ mod gpu {
         ) -> Result<BTreeMap<&'static str, Vec<u8>>> {
             ensure!(
                 (2..=crate::prefill_capacity::MAX_ROWS).contains(&rows),
-                "QSA batch requires 2 through 4096 rows"
+                "QSA batch requires 2 through {} rows",
+                crate::prefill_capacity::MAX_ROWS
             );
             ensure!(
                 hidden.len() == rows * 2560 * 2,
@@ -420,6 +431,132 @@ mod gpu {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn gguf_gamma_heads_match_independent_unit_rms_reference() -> Result<()> {
+            let metal = Metal::new()?;
+            for gamma in [false, true] {
+                let source = norm_source(SOURCE, gamma);
+                let one = metal.compile_msl_strict(&source, "qsa_project_rope_one")?;
+                let many = metal.compile_msl_strict(&source, "qsa_project_rope_rows")?;
+                let factors = metal.compile_msl_strict(&source, "qsa_rope_factors_rows")?;
+                let norm = |width| {
+                    upload(
+                        &metal,
+                        &if gamma {
+                            vec![0.5f32; width]
+                                .into_iter()
+                                .flat_map(f32::to_le_bytes)
+                                .collect::<Vec<_>>()
+                        } else {
+                            vec![bf16::from_f32(0.5).to_bits(); width]
+                                .into_iter()
+                                .flat_map(u16::to_le_bytes)
+                                .collect()
+                        },
+                    )
+                };
+                let index_norm = norm(128)?;
+                let query_norm = norm(256)?;
+                let key_norm = norm(256)?;
+                let epsilon = upload(&metal, &1e-6f32.to_le_bytes())?;
+                let positions = upload(&metal, &[0; 48])?;
+                let out = QsaBatchProjected::new(&metal, 2)?;
+                for buffer in [
+                    &out.index_projection,
+                    &out.query_projection,
+                    &out.key_projection,
+                ] {
+                    buffer.write_bytes(
+                        0,
+                        &vec![bf16::ONE.to_bits(); buffer.byte_len() / 2]
+                            .into_iter()
+                            .flat_map(u16::to_le_bytes)
+                            .collect::<Vec<_>>(),
+                    )?;
+                }
+                let single = QsaBatchProjected::new(&metal, 1)?;
+                let mut batch = metal.batch()?;
+                // SAFETY: Complete projected unit rows and checked disjoint outputs.
+                unsafe {
+                    encode_preparation(
+                        &mut batch,
+                        &factors,
+                        &many,
+                        &positions,
+                        [&index_norm, &query_norm, &key_norm, &epsilon],
+                        gamma,
+                        &out,
+                        2,
+                    )?;
+                    let bindings = [
+                        &out.index_projection,
+                        &out.query_projection,
+                        &out.key_projection,
+                        &index_norm,
+                        &query_norm,
+                        &key_norm,
+                        &out.cosine,
+                        &out.sine,
+                        &single.index_queries,
+                        &single.raw_index_key,
+                        &single.queries,
+                        &single.query_gate,
+                        &single.keys,
+                        &epsilon,
+                    ]
+                    .map(|buffer| Binding { buffer, offset: 0 });
+                    batch.dispatch_1d(&one, &bindings, 30 * 32, 32)?;
+                }
+                batch.submit().wait()?;
+                let expected = bf16::from_f32(
+                    ((if gamma { 0.5 } else { 1.5 }) / (1.0f64 + 1e-6).sqrt()) as f32,
+                )
+                .to_bits();
+                for buffer in [
+                    &out.index_queries,
+                    &out.queries,
+                    &out.keys,
+                    &single.index_queries,
+                    &single.queries,
+                    &single.keys,
+                ] {
+                    let mut bytes = vec![0; buffer.byte_len()];
+                    buffer.read_bytes(0, &mut bytes)?;
+                    ensure!(
+                        bytes
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .all(|word| u16::from_le_bytes(*word) == expected),
+                        "QSA gamma/delta RMS output differs"
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        #[ignore = "requires selected GGUF and exclusive Metal ownership"]
+        fn selected_gguf_decode_batch_share_gamma_parameters() -> Result<()> {
+            let package = Package::open(
+                std::env::var_os("MOESPRESSO_TEST_PACKAGE")
+                    .context("MOESPRESSO_TEST_PACKAGE is required")?,
+            )?;
+            let metal = Metal::new()?;
+            let decode = crate::qsa_projection::QsaProjector::new(&metal, &package, 3)?;
+            let shared = decode.shared_weights();
+            let batch = QsaBatchProjector::from_decode(&metal, &decode)?;
+            ensure!(
+                batch.norm_gamma
+                    && shared.norm_gamma
+                    && batch.index_norm.shares_allocation(&shared.index_norm)
+                    && batch.query_norm.shares_allocation(&shared.query_norm)
+                    && batch.key_norm.shares_allocation(&shared.key_norm),
+                "QSA decode/batch gamma parameter identity differs"
+            );
+            Ok(())
+        }
 
         fn fill(buffer: &Buffer, seed: usize) -> Result<()> {
             let bytes: Vec<u8> = (0..buffer.byte_len() / 2)
@@ -515,7 +652,7 @@ mod gpu {
                         batch.dispatch_1d(&old_project, &bindings, 30 * 32, 32)?;
                     }
                     encode_preparation(
-                        &mut batch, &factors, &project, &positions, norms, &actual, rows,
+                        &mut batch, &factors, &project, &positions, norms, false, &actual, rows,
                     )?;
                 }
                 assert!(actual.cosine.read_bytes(0, &mut [0; 2]).is_err());
@@ -544,7 +681,9 @@ mod gpu {
                 // SAFETY: The invalid extent is rejected before dispatch;
                 // this call must not read the otherwise uninitialized inputs.
                 let error = unsafe {
-                    encode_preparation(&mut batch, &factors, &project, &positions, norms, &out, 1)
+                    encode_preparation(
+                        &mut batch, &factors, &project, &positions, norms, false, &out, 1,
+                    )
                 }
                 .unwrap_err();
                 assert_eq!(error.to_string(), "QSA projection workspace is too small");

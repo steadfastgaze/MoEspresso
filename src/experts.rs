@@ -8,6 +8,8 @@ use half::f16;
 
 #[cfg(target_os = "macos")]
 mod chunks;
+#[cfg(target_os = "macos")]
+mod gguf;
 
 /// Sigmoid rounded to FP16 for each possible FP16 gate bit pattern.
 pub fn sigmoid_fp16_table() -> Vec<u8> {
@@ -40,6 +42,7 @@ mod gpu {
 
     use super::chunks::FixedChunks;
     use super::chunks::PreparedChunksGrowth;
+    use super::gguf::{PackedChunks, PreparedPackedGrowth, SharedExpert};
     use crate::iqk::{Codec, GemvDescriptor, Geometry, IqkGemv};
     use crate::metal::{Batch, Binding, Buffer, Completion, InFlight, Metal, Pipeline, Stream};
     use crate::package::{ExpertLayer, Projection};
@@ -53,6 +56,23 @@ mod gpu {
             down: IqkGemv,
         },
         Chunked(FixedChunks),
+        Gguf(PackedChunks),
+    }
+
+    enum SlotWrite<'a> {
+        Idle,
+        Disjoint,
+        Gated(&'a crate::metal::EventPoint),
+    }
+
+    struct NativeOps {
+        chunked_pipelines: Option<(Pipeline, Pipeline)>,
+        activation_pipeline: Pipeline,
+        reduction_pipeline: Pipeline,
+        input_fp16_pipeline: Pipeline,
+        gate_up_pipeline: Pipeline,
+        down_reduce_pipeline: Pipeline,
+        bounded_pipelines: Option<(Pipeline, Pipeline)>,
     }
 
     const EXPERT_SOURCE: &str = include_str!("../kernels/metal/expert_block.metal");
@@ -61,6 +81,15 @@ mod gpu {
     const HIDDEN: usize = 2560;
     const INTERMEDIATE: usize = 640;
     const DOWN_STORED: usize = 768;
+
+    fn full_identity_slots(capacity: usize, slots: &[Option<u32>]) -> bool {
+        capacity == 512
+            && slots.len() == 512
+            && slots
+                .iter()
+                .enumerate()
+                .all(|(slot, source)| *source == Some(slot as u32))
+    }
 
     fn buffer(metal: &Metal, len: usize) -> Result<Buffer> {
         metal.shared_buffer(len)
@@ -121,7 +150,7 @@ mod gpu {
         scores: Buffer,
         order: Buffer,
         output: Buffer,
-        sigmoid_table: Buffer,
+        sigmoid_table: Option<Buffer>,
     }
 
     pub struct PendingOutput {
@@ -131,6 +160,7 @@ mod gpu {
         activation: Buffer,
         down: Buffer,
         output: Buffer,
+        gguf_status: Option<Buffer>,
     }
 
     pub struct RoutedStages {
@@ -144,14 +174,26 @@ mod gpu {
     impl PendingOutput {
         /// Wait for the entire block and return one BF16 hidden row.
         pub fn wait(self) -> Result<Vec<u8>> {
-            let Self { flight, output, .. } = self;
+            let Self {
+                flight,
+                output,
+                gguf_status,
+                ..
+            } = self;
             flight.wait()?;
+            if let Some(status) = gguf_status {
+                super::gguf::check_status(&status)?;
+            }
             let mut bytes = vec![0; HIDDEN * 2];
             output.read_bytes(0, &mut bytes)?;
             Ok(bytes)
         }
 
         pub fn wait_stages(self) -> Result<RoutedStages> {
+            ensure!(
+                self.gguf_status.is_none(),
+                "GGUF intermediates are FP32; FP16 stage capture requires native IQ_K"
+            );
             let Self {
                 flight,
                 gate,
@@ -159,6 +201,7 @@ mod gpu {
                 activation,
                 down,
                 output,
+                gguf_status: _,
             } = self;
             flight.wait()?;
             fn read(buffer: Buffer) -> Result<Vec<u8>> {
@@ -182,14 +225,8 @@ mod gpu {
         row_workspace: crate::package::ExpertRowWorkspace,
         capacity: usize,
         storage: ExpertStorage,
-        chunked_pipelines: Option<(Pipeline, Pipeline)>,
-        activation_pipeline: Pipeline,
-        reduction_pipeline: Pipeline,
-        input_fp16_pipeline: Pipeline,
+        native: Option<NativeOps>,
         resident_routes_pipeline: Pipeline,
-        gate_up_pipeline: Pipeline,
-        down_reduce_pipeline: Pipeline,
-        bounded_pipelines: Option<(Pipeline, Pipeline)>,
         scratch: Scratch,
         slot_of: BTreeMap<u32, usize>,
         expert_at: Vec<Option<u32>>,
@@ -236,8 +273,13 @@ mod gpu {
 
     pub(crate) struct PreparedExpertSuffixGrowth<'a> {
         pool: &'a mut BoundedExperts,
-        growth: PreparedChunksGrowth,
+        growth: PreparedStorageGrowth,
         report: ExpertGrowthReport,
+    }
+
+    enum PreparedStorageGrowth {
+        Native(PreparedChunksGrowth),
+        Gguf(PreparedPackedGrowth),
     }
 
     impl PreparedExpertSuffixGrowth<'_> {
@@ -251,10 +293,15 @@ mod gpu {
                 growth,
                 report,
             } = self;
-            let ExpertStorage::Chunked(chunks) = &mut pool.storage else {
-                unreachable!("prepared expert growth lost fixed chunk storage");
-            };
-            chunks.commit_growth(growth);
+            match (&mut pool.storage, growth) {
+                (ExpertStorage::Chunked(chunks), PreparedStorageGrowth::Native(growth)) => {
+                    chunks.commit_growth(growth)
+                }
+                (ExpertStorage::Gguf(chunks), PreparedStorageGrowth::Gguf(growth)) => {
+                    chunks.commit_growth(growth)
+                }
+                _ => unreachable!("prepared expert growth lost fixed chunk storage"),
+            }
             pool.expert_at.resize(report.new_capacity, None);
             pool.last_use.resize(report.new_capacity, 0);
             pool.capacity = report.new_capacity;
@@ -276,13 +323,14 @@ mod gpu {
 
         pub(crate) fn commit(self) -> ExpertReleaseReport {
             let Self { pool, keep, report } = self;
-            let ExpertStorage::Chunked(chunks) = &mut pool.storage else {
-                unreachable!("prepared expert release lost fixed chunk storage");
-            };
             pool.slot_of.retain(|_, slot| *slot < report.new_capacity);
             pool.expert_at.truncate(report.new_capacity);
             pool.last_use.truncate(report.new_capacity);
-            chunks.commit_suffix(keep, report.new_capacity);
+            match &mut pool.storage {
+                ExpertStorage::Chunked(chunks) => chunks.commit_suffix(keep, report.new_capacity),
+                ExpertStorage::Gguf(chunks) => chunks.commit_suffix(keep, report.new_capacity),
+                _ => unreachable!("prepared expert release lost fixed chunk storage"),
+            }
             pool.capacity = report.new_capacity;
             report
         }
@@ -488,6 +536,12 @@ mod gpu {
                 capacity >= TOP_K && capacity <= layer.num_experts,
                 "bounded IQ_K capacity must fit top-10 and package expert count"
             );
+            if Projection::ALL
+                .iter()
+                .any(|&kind| layer.projection(kind).ggml_codec.is_some())
+            {
+                return Self::with_gguf_storage(metal, layer, capacity, row_workspace);
+            }
             let gate_g = Geometry::from_projection(layer.projection(Projection::Gate))?;
             let up_g = Geometry::from_projection(layer.projection(Projection::Up))?;
             let down_g = Geometry::from_projection(layer.projection(Projection::Down))?;
@@ -585,7 +639,7 @@ mod gpu {
                 scores: buffer(metal, TOP_K * 2)?,
                 order: buffer(metal, TOP_K * 4)?,
                 output: buffer(metal, HIDDEN * 2)?,
-                sigmoid_table,
+                sigmoid_table: Some(sigmoid_table),
             };
             let policy_capacity = if chunked {
                 super::chunks::MAX_BOUNDED_SLOTS
@@ -604,36 +658,38 @@ mod gpu {
                 row_workspace,
                 capacity,
                 storage,
-                chunked_pipelines,
-                activation_pipeline,
-                reduction_pipeline,
-                input_fp16_pipeline,
                 resident_routes_pipeline,
-                gate_up_pipeline,
-                down_reduce_pipeline,
-                bounded_pipelines: if capacity < 512 {
-                    let source = format!(
-                        "{}\n{}",
-                        ROUTED_SOURCE,
-                        include_str!("../kernels/metal/iqk_bounded.metal")
-                    );
-                    let suffix = |codec| match codec {
-                        Codec::Iq2K => "iq2",
-                        Codec::Iq3K => "iq3",
-                    };
-                    Some((
-                        metal.compile_msl_strict(
-                            &source,
-                            &format!("bounded_gate_{}", suffix(gate_g.codec())),
-                        )?,
-                        metal.compile_msl_strict(
-                            &source,
-                            &format!("bounded_down_{}", suffix(down_g.codec())),
-                        )?,
-                    ))
-                } else {
-                    None
-                },
+                native: Some(NativeOps {
+                    chunked_pipelines,
+                    activation_pipeline,
+                    reduction_pipeline,
+                    input_fp16_pipeline,
+                    gate_up_pipeline,
+                    down_reduce_pipeline,
+                    bounded_pipelines: if capacity < 512 {
+                        let source = format!(
+                            "{}\n{}",
+                            ROUTED_SOURCE,
+                            include_str!("../kernels/metal/iqk_bounded.metal")
+                        );
+                        let suffix = |codec| match codec {
+                            Codec::Iq2K => "iq2",
+                            Codec::Iq3K => "iq3",
+                        };
+                        Some((
+                            metal.compile_msl_strict(
+                                &source,
+                                &format!("bounded_gate_{}", suffix(gate_g.codec())),
+                            )?,
+                            metal.compile_msl_strict(
+                                &source,
+                                &format!("bounded_down_{}", suffix(down_g.codec())),
+                            )?,
+                        ))
+                    } else {
+                        None
+                    },
+                }),
                 scratch,
                 slot_of: BTreeMap::new(),
                 expert_at,
@@ -641,6 +697,103 @@ mod gpu {
                 frequency: BTreeMap::new(),
                 clock: 0,
             })
+        }
+
+        fn with_gguf_storage(
+            metal: &Metal,
+            layer: ExpertLayer,
+            capacity: usize,
+            row_workspace: crate::package::ExpertRowWorkspace,
+        ) -> Result<Self> {
+            let storage = ExpertStorage::Gguf(PackedChunks::new(metal, &layer, capacity)?);
+            let scratch = Scratch {
+                hidden: buffer(metal, HIDDEN * 2)?,
+                slots: buffer(metal, TOP_K * 4)?,
+                gate_dims: buffer(metal, 8)?,
+                down_dims: buffer(metal, 8)?,
+                gate: buffer(metal, TOP_K * INTERMEDIATE * 4)?,
+                up: buffer(metal, TOP_K * INTERMEDIATE * 4)?,
+                activation: buffer(metal, TOP_K * INTERMEDIATE * 4)?,
+                down: buffer(metal, TOP_K * HIDDEN * 4)?,
+                scores: buffer(metal, TOP_K * 2)?,
+                order: buffer(metal, TOP_K * 4)?,
+                output: buffer(metal, HIDDEN * 2)?,
+                sigmoid_table: None,
+            };
+            let policy_capacity = if capacity < 512 {
+                super::chunks::MAX_BOUNDED_SLOTS
+            } else {
+                capacity
+            };
+            let mut expert_at = Vec::new();
+            expert_at.try_reserve_exact(policy_capacity)?;
+            expert_at.resize(capacity, None);
+            let mut last_use = Vec::new();
+            last_use.try_reserve_exact(policy_capacity)?;
+            last_use.resize(capacity, 0);
+            Ok(Self {
+                metal: metal.clone(),
+                layer,
+                row_workspace,
+                capacity,
+                storage,
+                native: None,
+                resident_routes_pipeline: metal
+                    .compile_msl_strict(EXPERT_SOURCE, "prepare_resident_routes")?,
+                scratch,
+                slot_of: BTreeMap::new(),
+                expert_at,
+                last_use,
+                frequency: BTreeMap::new(),
+                clock: 0,
+            })
+        }
+
+        fn native_ops(&self) -> Result<&NativeOps> {
+            self.native
+                .as_ref()
+                .context("native IQ_K execution requires native expert storage")
+        }
+
+        fn sigmoid_table(&self) -> Result<&Buffer> {
+            self.scratch
+                .sigmoid_table
+                .as_ref()
+                .context("native IQ_K sigmoid table is absent for GGUF experts")
+        }
+
+        pub fn is_gguf(&self) -> bool {
+            matches!(self.storage, ExpertStorage::Gguf(_))
+        }
+
+        /// Three uint64 addresses per physical slot, in gate/up/down order.
+        pub fn retain_gguf_addresses(&self, batch: &mut Batch) -> Result<&Buffer> {
+            match &self.storage {
+                ExpertStorage::Gguf(chunks) => chunks.retain_addresses(batch),
+                _ => anyhow::bail!("packed addresses require GGUF expert storage"),
+            }
+        }
+
+        pub fn gguf_lookup_binding(&self) -> Result<Binding<'_>> {
+            match &self.storage {
+                ExpertStorage::Gguf(chunks) => Ok(chunks.lookup_binding()),
+                _ => anyhow::bail!("packed lookup requires GGUF expert storage"),
+            }
+        }
+
+        pub fn gguf_ready(&self) -> Result<&Buffer> {
+            match &self.storage {
+                ExpertStorage::Gguf(chunks) => Ok(&chunks.ready),
+                _ => anyhow::bail!("packed readiness requires GGUF expert storage"),
+            }
+        }
+
+        /// Clear sticky packed status only after all preceding readers retire.
+        pub fn reset_gguf_status(&self) -> Result<()> {
+            if let ExpertStorage::Gguf(chunks) = &self.storage {
+                chunks.status.write_bytes(0, &0u32.to_le_bytes())?;
+            }
+            Ok(())
         }
 
         pub fn capacity(&self) -> usize {
@@ -659,14 +812,23 @@ mod gpu {
                 target_capacity >= TOP_K,
                 "expert release target cannot fit top-ten routes"
             );
-            let ExpertStorage::Chunked(chunks) = &self.storage else {
-                anyhow::bail!("expert suffix release requires fixed chunk storage");
+            let (keep, released_requested_bytes) = match &self.storage {
+                ExpertStorage::Chunked(chunks) => {
+                    ensure!(
+                        chunks.capacity() == self.capacity,
+                        "expert storage capacity differs from slot policy"
+                    );
+                    chunks.prepare_suffix(target_capacity)?
+                }
+                ExpertStorage::Gguf(chunks) => {
+                    ensure!(
+                        chunks.capacity() == self.capacity,
+                        "expert storage capacity differs from slot policy"
+                    );
+                    chunks.prepare_suffix(target_capacity)?
+                }
+                _ => anyhow::bail!("expert suffix release requires fixed chunk storage"),
             };
-            ensure!(
-                chunks.capacity() == self.capacity,
-                "expert storage capacity differs from slot policy"
-            );
-            let (keep, released_requested_bytes) = chunks.prepare_suffix(target_capacity)?;
             self.check_resize_idle()?;
             let report = ExpertReleaseReport {
                 old_capacity: self.capacity,
@@ -687,10 +849,11 @@ mod gpu {
 
         fn check_resize_idle(&self) -> Result<()> {
             self.row_workspace.check_idle()?;
-            let ExpertStorage::Chunked(chunks) = &self.storage else {
-                anyhow::bail!("expert resizing requires fixed chunk storage");
-            };
-            chunks.check_quiescent()?;
+            match &self.storage {
+                ExpertStorage::Chunked(chunks) => chunks.check_quiescent()?,
+                ExpertStorage::Gguf(chunks) if chunks.bounded() => chunks.check_quiescent()?,
+                _ => anyhow::bail!("expert resizing requires fixed chunk storage"),
+            }
             for buffer in [
                 &self.scratch.hidden,
                 &self.scratch.slots,
@@ -703,9 +866,11 @@ mod gpu {
                 &self.scratch.scores,
                 &self.scratch.order,
                 &self.scratch.output,
-                &self.scratch.sigmoid_table,
             ] {
                 buffer.read_bytes(0, &mut [])?;
+            }
+            if let Some(table) = &self.scratch.sigmoid_table {
+                table.read_bytes(0, &mut [])?;
             }
             ensure!(
                 self.expert_at.len() == self.capacity && self.last_use.len() == self.capacity,
@@ -733,16 +898,28 @@ mod gpu {
             &self,
             target_capacity: usize,
         ) -> Result<ExpertGrowthReport> {
-            let ExpertStorage::Chunked(chunks) = &self.storage else {
-                anyhow::bail!("expert suffix growth requires fixed chunk storage");
-            };
             ensure!(
-                chunks.capacity() == self.capacity
-                    && self.expert_at.capacity() >= target_capacity
+                self.expert_at.capacity() >= target_capacity
                     && self.last_use.capacity() >= target_capacity,
                 "expert growth retained slot-policy capacity differs"
             );
-            let quote = chunks.quote_growth(target_capacity)?;
+            let quote = match &self.storage {
+                ExpertStorage::Chunked(chunks) => {
+                    ensure!(
+                        chunks.capacity() == self.capacity,
+                        "expert storage capacity differs from slot policy"
+                    );
+                    chunks.quote_growth(target_capacity)?
+                }
+                ExpertStorage::Gguf(chunks) => {
+                    ensure!(
+                        chunks.capacity() == self.capacity,
+                        "expert storage capacity differs from slot policy"
+                    );
+                    chunks.quote_growth(target_capacity)?
+                }
+                _ => anyhow::bail!("expert suffix growth requires fixed chunk storage"),
+            };
             Ok(ExpertGrowthReport {
                 old_capacity: self.capacity,
                 new_capacity: target_capacity,
@@ -759,16 +936,29 @@ mod gpu {
         ) -> Result<PreparedExpertSuffixGrowth<'_>> {
             let report = self.quote_growth_suffix(target_capacity)?;
             self.check_resize_idle()?;
-            let ExpertStorage::Chunked(chunks) = &self.storage else {
-                unreachable!()
+            let growth = match &self.storage {
+                ExpertStorage::Chunked(chunks) => {
+                    let growth = chunks.prepare_growth(&self.metal, target_capacity)?;
+                    ensure!(
+                        growth.quote.added_requested_bytes == report.added_requested_bytes
+                            && growth.quote.preparation_requested_bytes
+                                == report.preparation_requested_bytes,
+                        "expert growth preparation differs from quote"
+                    );
+                    PreparedStorageGrowth::Native(growth)
+                }
+                ExpertStorage::Gguf(chunks) => {
+                    let growth = chunks.prepare_growth(&self.metal, target_capacity)?;
+                    ensure!(
+                        growth.quote.added_requested_bytes == report.added_requested_bytes
+                            && growth.quote.preparation_requested_bytes
+                                == report.preparation_requested_bytes,
+                        "expert growth preparation differs from quote"
+                    );
+                    PreparedStorageGrowth::Gguf(growth)
+                }
+                _ => unreachable!(),
             };
-            let growth = chunks.prepare_growth(&self.metal, target_capacity)?;
-            ensure!(
-                growth.quote.added_requested_bytes == report.added_requested_bytes
-                    && growth.quote.preparation_requested_bytes
-                        == report.preparation_requested_bytes,
-                "expert growth preparation differs from quote"
-            );
             Ok(PreparedExpertSuffixGrowth {
                 pool: self,
                 growth,
@@ -778,6 +968,7 @@ mod gpu {
 
         pub(crate) fn is_chunked(&self) -> bool {
             matches!(self.storage, ExpertStorage::Chunked(_))
+                || matches!(&self.storage, ExpertStorage::Gguf(chunks) if chunks.bounded())
         }
 
         /// Retain every physical owner read through the published slot table
@@ -835,6 +1026,7 @@ mod gpu {
                     down.check_writable()
                 }
                 ExpertStorage::Chunked(chunks) => chunks.check_writable(),
+                ExpertStorage::Gguf(chunks) => chunks.check_writable(),
             }
         }
 
@@ -851,6 +1043,9 @@ mod gpu {
                         ],
                         local,
                     ))
+                }
+                ExpertStorage::Gguf(_) => {
+                    anyhow::bail!("native projection access requires native IQ_K storage")
                 }
             }
         }
@@ -989,10 +1184,7 @@ mod gpu {
                                 self.load_read_row_disjoint(source, row, &protected, reader_slots)?
                             }
                         } else {
-                            let mut row = workspace.row(self.layer.row_bytes)?;
-                            {
-                                self.layer.read_row_into(source as usize, &mut row)?;
-                            }
+                            let row = workspace.read_row(&self.layer, source)?;
                             // SAFETY: The unchanged prefill scope excludes all readers.
                             unsafe {
                                 self.load_read_row_disjoint(source, &row, &protected, reader_slots)?
@@ -1021,16 +1213,22 @@ mod gpu {
                 !reader_slots.contains(&slot),
                 "prefill victim has an outstanding reader"
             );
-            self.replace_source(source, slot, row, |projections, rows, local| {
-                // SAFETY: The selected physical slot is outside every recorded
-                // reader; every projection span is preflighted before invalidation.
-                for (projection, row) in projections.into_iter().zip(rows) {
-                    unsafe {
-                        projection.write_slot_disjoint(local, row)?;
+            self.replace_source(
+                source,
+                slot,
+                row,
+                SlotWrite::Disjoint,
+                |projections, rows, local| {
+                    // SAFETY: The selected physical slot is outside every recorded
+                    // reader; every projection span is preflighted before invalidation.
+                    for (projection, row) in projections.into_iter().zip(rows) {
+                        unsafe {
+                            projection.write_slot_disjoint(local, row)?;
+                        }
                     }
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                },
+            )?;
             Ok(slot)
         }
 
@@ -1113,17 +1311,20 @@ mod gpu {
             // buffers must be writable before changing the published map.
             self.check_writable()?;
             let workspace = self.row_workspace.clone();
-            let mut row = workspace.row(self.layer.row_bytes)?;
-            {
-                self.layer.read_row_into(source as usize, &mut row)?;
-            }
+            let row = workspace.read_row(&self.layer, source)?;
             let slot = self.choose_slot(protected)?;
-            self.replace_source(source, slot, &row, |projections, rows, local| {
-                for (projection, row) in projections.into_iter().zip(rows) {
-                    projection.write_slot(local, row)?;
-                }
-                Ok(())
-            })?;
+            self.replace_source(
+                source,
+                slot,
+                &row,
+                SlotWrite::Idle,
+                |projections, rows, local| {
+                    for (projection, row) in projections.into_iter().zip(rows) {
+                        projection.write_slot(local, row)?;
+                    }
+                    Ok(())
+                },
+            )?;
             Ok(slot)
         }
 
@@ -1132,11 +1333,31 @@ mod gpu {
             source: u32,
             slot: usize,
             row: &[u8],
+            mode: SlotWrite<'_>,
             write: impl FnOnce([&IqkGemv; 3], [&[u8]; 3], usize) -> Result<()>,
         ) -> Result<()> {
             let gate = self.layer.projection(Projection::Gate).bytes(row)?;
             let up = self.layer.projection(Projection::Up).bytes(row)?;
             let down = self.layer.projection(Projection::Down).bytes(row)?;
+            if let ExpertStorage::Gguf(chunks) = &self.storage {
+                chunks.preflight(slot, [gate, up, down])?;
+                return publish_replacement(
+                    &mut self.slot_of,
+                    &mut self.expert_at,
+                    source,
+                    slot,
+                    || {
+                        let (disjoint, event) = match mode {
+                            SlotWrite::Idle => (false, None),
+                            SlotWrite::Disjoint => (true, None),
+                            SlotWrite::Gated(event) => (false, Some(event)),
+                        };
+                        // SAFETY: Existing loader scopes supply disjoint/gated modes
+                        // only after excluding preceding readers of the victim.
+                        unsafe { chunks.write(slot, [gate, up, down], disjoint, event) }
+                    },
+                );
+            }
             let (projections, local) = Self::projections_at(&self.storage, slot)?;
             for (projection, row) in projections.into_iter().zip([gate, up, down]) {
                 projection.preflight_slot(local, row)?;
@@ -1217,6 +1438,32 @@ mod gpu {
             gate: Option<&crate::metal::EventPoint>,
         ) -> Result<[u32; TOP_K]> {
             let protected = self.check_sources(sources)?;
+            // SAFETY: Forward the caller's exclusive publication contract.
+            unsafe { self.load_with_gate(&protected, gate)? };
+            let mut slots = [0u32; TOP_K];
+            for (i, source) in sources.iter().enumerate() {
+                let slot = *self
+                    .slot_of
+                    .get(source)
+                    .context("selected expert is not published")?;
+                ensure!(
+                    self.expert_at[slot] == Some(*source),
+                    "stale bounded IQ_K slot mapping"
+                );
+                slots[i] = u32::try_from(slot)?;
+            }
+            Ok(slots)
+        }
+
+        /// Make every protected source resident, touching each once.
+        ///
+        /// # Safety
+        /// Same contract as `ensure_with_gate`.
+        unsafe fn load_with_gate(
+            &mut self,
+            protected: &BTreeSet<u32>,
+            gate: Option<&crate::metal::EventPoint>,
+        ) -> Result<()> {
             let workspace = self.row_workspace.clone();
             let missing: Vec<_> = protected
                 .iter()
@@ -1238,14 +1485,11 @@ mod gpu {
                         if let Some(cursor) = &mut rows {
                             let row = cursor.next(source)?;
                             // SAFETY: Every demand reader waits on the unchanged gate.
-                            unsafe { self.load_demand_row(source, row, &protected, gate)? }
+                            unsafe { self.load_demand_row(source, row, protected, gate)? }
                         } else {
-                            let mut row = workspace.row(self.layer.row_bytes)?;
-                            {
-                                self.layer.read_row_into(source as usize, &mut row)?;
-                            }
+                            let row = workspace.read_row(&self.layer, source)?;
                             // SAFETY: The same gate and exclusive inference owner apply.
-                            unsafe { self.load_demand_row(source, &row, &protected, gate)? }
+                            unsafe { self.load_demand_row(source, &row, protected, gate)? }
                         }
                     }
                 };
@@ -1254,19 +1498,7 @@ mod gpu {
             if let Some(rows) = rows {
                 rows.finish()?;
             }
-            let mut slots = [0u32; TOP_K];
-            for (i, source) in sources.iter().enumerate() {
-                let slot = *self
-                    .slot_of
-                    .get(source)
-                    .context("selected expert is not published")?;
-                ensure!(
-                    self.expert_at[slot] == Some(*source),
-                    "stale bounded IQ_K slot mapping"
-                );
-                slots[i] = u32::try_from(slot)?;
-            }
-            Ok(slots)
+            Ok(())
         }
 
         /// The caller excludes prior readers and holds future readers behind
@@ -1284,7 +1516,8 @@ mod gpu {
                 self.check_writable()?;
             }
             let slot = self.choose_slot(protected)?;
-            self.replace_source(source, slot, row, |projections, rows, local| {
+            let mode = gate.map_or(SlotWrite::Idle, SlotWrite::Gated);
+            self.replace_source(source, slot, row, mode, |projections, rows, local| {
                 for (projection, row) in projections.into_iter().zip(rows) {
                     if let Some(event) = gate {
                         // SAFETY: The caller excludes all readers behind this event.
@@ -1319,6 +1552,24 @@ mod gpu {
             // SAFETY: Same exclusive publication contract as this method.
             let slots = unsafe { self.ensure_with_gate(sources, Some(event))? };
             self.write_selectors(sources, scores, &slots, Some(event))
+        }
+
+        /// Publish a verified round's demand union under one gate and return
+        /// the slot of every source.
+        ///
+        /// # Safety
+        /// Earlier pool readers have retired. Every future pool and slot map
+        /// read must wait on this exact unopened publication point.
+        pub(crate) unsafe fn publish_gated_union(
+            &mut self,
+            active: &BTreeSet<u32>,
+            event: &crate::metal::EventPoint,
+        ) -> Result<[u32; 512]> {
+            ensure!(!event.reached(), "expert publication gate already released");
+            self.validate_group(active, &BTreeSet::new())?;
+            // SAFETY: Same exclusive publication contract as this method.
+            unsafe { self.load_with_gate(active, Some(event))? };
+            self.residency_map()
         }
 
         fn write_selectors(
@@ -1362,7 +1613,10 @@ mod gpu {
             flag: &Buffer,
         ) -> Result<Buffer> {
             ensure!(
-                self.bounded_pipelines.is_some(),
+                self.native
+                    .as_ref()
+                    .is_some_and(|ops| ops.bounded_pipelines.is_some())
+                    || (self.is_gguf() && self.capacity < 512),
                 "bounded kernels require bounded residency"
             );
             self.encode_selected_with_guard(batch, hidden, Some(flag))
@@ -1393,8 +1647,20 @@ mod gpu {
             self.encode_selected_device(batch, hidden)
         }
 
-        /// Identity-resident weights require no loading or CPU route readback.
-        /// The GPU guard validates selectors before they become addresses.
+        pub(crate) fn is_full_identity_resident(&self) -> bool {
+            let full_storage = match &self.storage {
+                ExpertStorage::Contiguous { .. } => true,
+                ExpertStorage::Gguf(chunks) => !chunks.bounded(),
+                ExpertStorage::Chunked(_) => false,
+            };
+            full_storage && full_identity_slots(self.capacity, &self.expert_at)
+        }
+
+        /// Identity-resident weights require no loading or CPU route readback,
+        /// and the GPU guard validates selectors before they become addresses.
+        /// With a shared expert, the GGUF dispatches also run it and return
+        /// the complete layer output.
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn encode_full_resident_device(
             &self,
             batch: &mut Batch,
@@ -1403,14 +1669,10 @@ mod gpu {
             scores: &Buffer,
             changed: &Buffer,
             status: &Buffer,
+            shared: Option<&SharedExpert<'_>>,
         ) -> Result<Buffer> {
             ensure!(
-                self.capacity == 512
-                    && self
-                        .expert_at
-                        .iter()
-                        .enumerate()
-                        .all(|(slot, source)| *source == Some(slot as u32)),
+                self.is_full_identity_resident(),
                 "device-only expert routing requires full identity residency"
             );
             ensure!(
@@ -1436,7 +1698,32 @@ mod gpu {
             unsafe {
                 batch.dispatch_1d(&self.resident_routes_pipeline, &bindings, 1, 1)?;
             }
-            self.encode_selected_device(batch, hidden)
+            let Some(shared) = shared else {
+                return self.encode_selected_device(batch, hidden);
+            };
+            let ExpertStorage::Gguf(chunks) = &self.storage else {
+                anyhow::bail!("the shared expert joins only GGUF expert dispatches");
+            };
+            chunks.encode_with_shared(batch, self.gguf_bindings(hidden, None), shared)
+        }
+
+        fn gguf_bindings<'a>(
+            &'a self,
+            hidden: &'a Buffer,
+            publication: Option<&'a Buffer>,
+        ) -> super::gguf::BlockBindings<'a> {
+            super::gguf::BlockBindings {
+                hidden,
+                slots: &self.scratch.slots,
+                scores: &self.scratch.scores,
+                order: &self.scratch.order,
+                gate: &self.scratch.gate,
+                up: &self.scratch.up,
+                activation: &self.scratch.activation,
+                down: &self.scratch.down,
+                output: &self.scratch.output,
+                publication,
+            }
         }
 
         fn encode_selected_device(&self, batch: &mut Batch, hidden: &Buffer) -> Result<Buffer> {
@@ -1449,6 +1736,9 @@ mod gpu {
             hidden: &Buffer,
             publication: Option<&Buffer>,
         ) -> Result<Buffer> {
+            if let ExpertStorage::Gguf(chunks) = &self.storage {
+                return chunks.encode(batch, self.gguf_bindings(hidden, publication));
+            }
             if let ExpertStorage::Chunked(chunks) = &self.storage {
                 return self.encode_chunked(
                     batch,
@@ -1460,18 +1750,19 @@ mod gpu {
             let gate = self.projection(Projection::Gate)?.0.stream_bindings();
             let up = self.projection(Projection::Up)?.0.stream_bindings();
             let down = self.projection(Projection::Down)?.0.stream_bindings();
+            let native = self.native_ops()?;
             let binding = |buffer| Binding { buffer, offset: 0 };
             // SAFETY: Conversion reads the initialized hidden row and writes
             // exactly HIDDEN FP16 cells; it does not access expert selectors.
             unsafe {
                 batch.dispatch_1d(
-                    &self.input_fp16_pipeline,
+                    &native.input_fp16_pipeline,
                     &[binding(hidden), binding(&self.scratch.hidden)],
                     HIDDEN,
                     256,
                 )?;
             }
-            let guarded = self.bounded_pipelines.as_ref();
+            let guarded = native.bounded_pipelines.as_ref();
             let mut dispatch = |normal: &Pipeline,
                                 guarded: Option<&Pipeline>,
                                 bindings: &[Binding<'_>],
@@ -1499,7 +1790,7 @@ mod gpu {
             // The ordinary path has published selectors; the bounded path
             // waits for publication and validates its flag before addressing.
             dispatch(
-                &self.gate_up_pipeline,
+                &native.gate_up_pipeline,
                 guarded.map(|pipelines| &pipelines.0),
                 &[
                     binding(&self.scratch.hidden),
@@ -1518,7 +1809,7 @@ mod gpu {
                     up[5],
                     binding(&self.scratch.slots),
                     binding(&self.scratch.order),
-                    binding(&self.scratch.sigmoid_table),
+                    binding(self.sigmoid_table()?),
                     binding(&self.scratch.gate),
                     binding(&self.scratch.up),
                     binding(&self.scratch.activation),
@@ -1527,7 +1818,7 @@ mod gpu {
                 80,
             )?;
             dispatch(
-                &self.down_reduce_pipeline,
+                &native.down_reduce_pipeline,
                 guarded.map(|pipelines| &pipelines.1),
                 &[
                     binding(&self.scratch.activation),
@@ -1558,6 +1849,7 @@ mod gpu {
             chunks: &FixedChunks,
         ) -> Result<Buffer> {
             let (gate, down) = self
+                .native_ops()?
                 .chunked_pipelines
                 .as_ref()
                 .context("missing chunked routed kernels")?;
@@ -1568,7 +1860,7 @@ mod gpu {
             // SAFETY: Identical native input conversion and single-row geometry.
             unsafe {
                 batch.dispatch_1d(
-                    &self.input_fp16_pipeline,
+                    &self.native_ops()?.input_fp16_pipeline,
                     &[binding(hidden), binding(&self.scratch.hidden)],
                     HIDDEN,
                     256,
@@ -1594,7 +1886,7 @@ mod gpu {
                         gate_table,
                         binding(&self.scratch.slots),
                         binding(&self.scratch.order),
-                        binding(&self.scratch.sigmoid_table),
+                        binding(self.sigmoid_table()?),
                         binding(&self.scratch.gate),
                         binding(&self.scratch.up),
                         binding(&self.scratch.activation),
@@ -1638,6 +1930,31 @@ mod gpu {
             sources: &[u32; TOP_K],
             scores_bf16: &[u8],
         ) -> Result<Buffer> {
+            if self.is_gguf() {
+                ensure!(
+                    hidden_bf16.len() == HIDDEN * 2 && scores_bf16.len() == TOP_K * 2,
+                    "GGUF expert hidden or score byte count differs"
+                );
+                ensure!(
+                    hidden_bf16
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|b| bf16::from_bits(u16::from_le_bytes(*b)).is_finite()),
+                    "GGUF expert hidden values must be finite"
+                );
+                let scores: Vec<_> = scores_bf16
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| u16::from_le_bytes(*b))
+                    .collect();
+                let scores: [u16; TOP_K] = scores.try_into().expect("checked top-k score count");
+                self.scratch.hidden.write_bytes(0, hidden_bf16)?;
+                self.reset_gguf_status()?;
+                let hidden = self.scratch.hidden.clone();
+                return self.encode_routed_device(batch, &hidden, sources, &scores);
+            }
             ensure!(
                 !self.is_chunked(),
                 "diagnostic routed GEMV requires contiguous expert storage"
@@ -1722,7 +2039,7 @@ mod gpu {
                     &self.scratch.up,
                 )?;
                 batch.dispatch_1d(
-                    &self.activation_pipeline,
+                    &self.native_ops()?.activation_pipeline,
                     &[
                         Binding {
                             buffer: &self.scratch.gate,
@@ -1733,7 +2050,7 @@ mod gpu {
                             offset: 0,
                         },
                         Binding {
-                            buffer: &self.scratch.sigmoid_table,
+                            buffer: self.sigmoid_table()?,
                             offset: 0,
                         },
                         Binding {
@@ -1754,7 +2071,7 @@ mod gpu {
                     &self.scratch.down,
                 )?;
                 batch.dispatch_1d(
-                    &self.reduction_pipeline,
+                    &self.native_ops()?.reduction_pipeline,
                     &[
                         Binding {
                             buffer: &self.scratch.down,
@@ -1795,6 +2112,10 @@ mod gpu {
                 activation: self.scratch.activation.clone(),
                 down: self.scratch.down.clone(),
                 output,
+                gguf_status: match &self.storage {
+                    ExpertStorage::Gguf(chunks) => Some(chunks.status.clone()),
+                    _ => None,
+                },
             })
         }
 
@@ -1807,6 +2128,12 @@ mod gpu {
             self.submit(hidden_bf16, sources, scores_bf16)?.wait()
         }
     }
+
+    #[cfg(test)]
+    mod gguf_pool_tests;
+
+    #[cfg(test)]
+    mod test_slots;
 
     #[cfg(test)]
     mod overlap_device_tests {
@@ -2079,7 +2406,7 @@ mod gpu {
                             metal.memory_stats()?.live_requested_buffer_bytes - requested,
                             quote.added_requested_bytes
                         );
-                        assert!(pool.bounded_pipelines.is_some());
+                        assert!(pool.native_ops()?.bounded_pipelines.is_some());
                         assert_eq!(run_routes(&mut pool, &routes)?, expected_routes);
                         assert_eq!(
                             mlp.run_device_replay(&packed_hidden, 512, &mut pool)?,
@@ -2258,29 +2585,7 @@ mod gpu {
         fn narrow_prefetch_failure_preserves_sorted_publication_and_retry() -> Result<()> {
             fn payloads(pool: &BoundedExperts) -> Result<Vec<Vec<u8>>> {
                 (0..pool.capacity)
-                    .map(|slot| {
-                        let (projections, local) =
-                            BoundedExperts::projections_at(&pool.storage, slot)?;
-                        let mut row = Vec::new();
-                        for (projection, kind) in projections.into_iter().zip(Projection::ALL) {
-                            let geometry = Geometry::from_projection(pool.layer.projection(kind))?;
-                            let bindings = projection.stream_bindings();
-                            for (binding, bytes) in bindings
-                                .into_iter()
-                                .zip(IqkGemv::slot_stream_bytes(geometry)?)
-                            {
-                                if bytes != 0 {
-                                    let start = row.len();
-                                    row.resize(start + bytes, 0);
-                                    binding.buffer.read_bytes(
-                                        binding.offset + local * bytes,
-                                        &mut row[start..],
-                                    )?;
-                                }
-                            }
-                        }
-                        Ok(row)
-                    })
+                    .map(|slot| pool.test_slot_payload(slot))
                     .collect()
             }
 
@@ -2464,25 +2769,11 @@ mod gpu {
                               source: u32,
                               index: usize|
                  -> Result<()> {
-                    let (projections, local) = BoundedExperts::projections_at(
-                        &pool.storage,
-                        map[source as usize] as usize,
-                    )?;
-                    let bindings = projections.map(|projection| projection.stream_bindings()[0]);
-                    let mut args = Projection::ALL
-                        .into_iter()
-                        .map(|kind| {
-                            Ok(u32::try_from(
-                                local
-                                    * IqkGemv::slot_stream_bytes(Geometry::from_projection(
-                                        pool.layer.projection(kind),
-                                    )?)?[0],
-                            )?)
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    args.push(index as u32);
+                    let bindings =
+                        pool.test_slot_projection_bindings(map[source as usize] as usize)?;
+                    let args = [0, 0, 0, index as u32];
                     let bytes: Vec<_> = args.iter().flat_map(|word| word.to_le_bytes()).collect();
-                    // SAFETY: Each qs address is inside this source's captured
+                    // SAFETY: Each projection address is inside this source's captured
                     // physical slot; the output contains three words per group.
                     unsafe {
                         batch.dispatch_1d_with_inline(
@@ -2587,6 +2878,131 @@ mod gpu {
     #[cfg(test)]
     mod pool_tests {
         use super::*;
+
+        #[derive(Debug, PartialEq)]
+        struct PreparedRoutes {
+            slots: Vec<u32>,
+            scores: Vec<u16>,
+            order: Vec<u32>,
+            status: u32,
+        }
+
+        /// Run `prepare_resident_routes` once on ten routes.
+        fn prepare_routes(
+            ids: [u32; TOP_K],
+            scores: [u16; TOP_K],
+            changed: u32,
+        ) -> Result<PreparedRoutes> {
+            let metal = Metal::new()?;
+            let words = |values: &[u32]| -> Result<Buffer> {
+                let buffer = metal.shared_buffer(values.len() * 4)?;
+                let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+                buffer.write_bytes(0, &bytes)?;
+                Ok(buffer)
+            };
+            let halves = |values: &[u16]| -> Result<Buffer> {
+                let buffer = metal.shared_buffer(values.len() * 2)?;
+                let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+                buffer.write_bytes(0, &bytes)?;
+                Ok(buffer)
+            };
+            let buffers = [
+                words(&ids)?,
+                halves(&scores)?,
+                words(&[changed])?,
+                words(&[7; TOP_K])?,
+                halves(&[7; TOP_K])?,
+                words(&[7; TOP_K])?,
+                words(&[0])?,
+            ];
+            let pipeline = metal.compile_msl_strict(EXPERT_SOURCE, "prepare_resident_routes")?;
+            let bindings = buffers
+                .each_ref()
+                .map(|buffer| Binding { buffer, offset: 0 });
+            let mut batch = metal.batch()?;
+            // SAFETY: One thread reads ten routes and writes ten of each output.
+            unsafe { batch.dispatch_1d(&pipeline, &bindings, 1, 1)? };
+            batch.submit().wait()?;
+            let read = |buffer: &Buffer, width: usize| -> Result<Vec<u8>> {
+                let mut bytes = vec![0; TOP_K * width];
+                buffer.read_bytes(0, &mut bytes)?;
+                Ok(bytes)
+            };
+            let u32s = |bytes: Vec<u8>| -> Vec<u32> {
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|w| u32::from_le_bytes(*w))
+                    .collect()
+            };
+            let mut status = [0; 4];
+            buffers[6].read_bytes(0, &mut status)?;
+            Ok(PreparedRoutes {
+                slots: u32s(read(&buffers[3], 4)?),
+                scores: read(&buffers[4], 2)?
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|w| u16::from_le_bytes(*w))
+                    .collect(),
+                order: u32s(read(&buffers[5], 4)?),
+                status: u32::from_le_bytes(status),
+            })
+        }
+
+        #[test]
+        fn resident_routes_sort_by_source_and_fail_closed() -> Result<()> {
+            let ids = [41, 7, 300, 2, 511, 90, 13, 256, 64, 8];
+            let scores: [u16; TOP_K] = std::array::from_fn(|i| 0x3f80 + i as u16);
+            let mut order: Vec<u32> = (0..TOP_K as u32).collect();
+            order.sort_by_key(|&route| ids[route as usize]);
+            let pick = |order: &[u32], values: &[u32]| -> Vec<u32> {
+                order.iter().map(|&r| values[r as usize]).collect()
+            };
+            assert_eq!(
+                prepare_routes(ids, scores, 0)?,
+                PreparedRoutes {
+                    slots: pick(&order, &ids),
+                    scores: order.iter().map(|&r| scores[r as usize]).collect(),
+                    order: order.clone(),
+                    status: 0,
+                }
+            );
+            // A repeated source keeps a stable order but publishes no slot.
+            let mut repeated = ids;
+            repeated[9] = 41;
+            let mut stable: Vec<u32> = (0..TOP_K as u32).collect();
+            stable.sort_by_key(|&route| repeated[route as usize]);
+            let failed = |order: Vec<u32>| PreparedRoutes {
+                slots: vec![0; TOP_K],
+                scores: vec![0; TOP_K],
+                order,
+                status: 1,
+            };
+            assert_eq!(prepare_routes(repeated, scores, 0)?, failed(stable));
+            let mut invalid = ids;
+            invalid[0] = 512;
+            let mut sorted: Vec<u32> = (0..TOP_K as u32).collect();
+            sorted.sort_by_key(|&route| invalid[route as usize]);
+            assert_eq!(prepare_routes(invalid, scores, 0)?, failed(sorted));
+            assert_eq!(prepare_routes(ids, scores, 1)?, failed(order));
+            Ok(())
+        }
+
+        #[test]
+        fn full_identity_requires_every_published_physical_slot() {
+            let mut slots: Vec<_> = (0..512u32).map(Some).collect();
+            assert!(full_identity_slots(512, &slots));
+            assert!(!full_identity_slots(511, &slots));
+            assert!(!full_identity_slots(512, &slots[..511]));
+            assert!(!full_identity_slots(512, &[]));
+            slots.swap(0, 511);
+            assert!(!full_identity_slots(512, &slots));
+            slots.swap(0, 511);
+            slots[511] = None;
+            assert!(!full_identity_slots(512, &slots));
+        }
 
         #[test]
         fn prefill_captures_only_published_unique_physical_slots() {
@@ -2707,6 +3123,9 @@ pub(crate) use gpu::PrefillLoadScope;
 
 #[cfg(target_os = "macos")]
 pub(crate) use gpu::{PreparedExpertSuffixGrowth, PreparedExpertSuffixRelease};
+
+#[cfg(target_os = "macos")]
+pub(crate) use gguf::SharedExpert;
 
 #[cfg(test)]
 mod tests {

@@ -23,19 +23,34 @@ kernel void qwen4_sigmoid_bf16_words(
     if (i < 65536) output[i] = mlp_round(mlp_sigmoid(mlp_bf16(input[i])));
 }
 
-// Each array is one BF16 vector. The activation's SiLU and multiply are
-// separate BF16 operations in the shared branch.
+// The activation's SiLU and multiply are separate BF16 operations in the
+// shared branch.
+inline ushort mlp_shared_activation(ushort gate, ushort up) {
+    float g = mlp_bf16(gate);
+    float u = mlp_bf16(up);
+    float logistic = mlp_sigmoid(g);
+    float silu = mlp_bf16(mlp_round(g * logistic));
+    return mlp_round(silu * u);
+}
+
+// The shared down row scaled by the sigmoid of its scalar gate logit.
+inline ushort mlp_shared_product(ushort down, ushort gate_logit) {
+    float scalar = mlp_sigmoid(mlp_bf16(gate_logit));
+    return mlp_round(scalar * mlp_bf16(down));
+}
+
+inline ushort mlp_bf16_add(ushort left, ushort right) {
+    return mlp_round(mlp_bf16(left) + mlp_bf16(right));
+}
+
+// Each array is one BF16 vector.
 kernel void qwen4_shared_activate(
     device const ushort* gate [[buffer(0)]],
     device const ushort* up [[buffer(1)]],
     device ushort* activated [[buffer(2)]],
     uint i [[thread_position_in_grid]]) {
     if (i >= 640) return;
-    float g = mlp_bf16(gate[i]);
-    float u = mlp_bf16(up[i]);
-    float logistic = mlp_sigmoid(g);
-    float silu = mlp_bf16(mlp_round(g * logistic));
-    activated[i] = mlp_round(silu * u);
+    activated[i] = mlp_shared_activation(gate[i], up[i]);
 }
 
 kernel void qwen4_shared_finish(
@@ -46,8 +61,7 @@ kernel void qwen4_shared_finish(
     device ushort* final [[buffer(4)]],
     uint i [[thread_position_in_grid]]) {
     if (i >= 2560) return;
-    float scalar = mlp_sigmoid(mlp_bf16(gate_logit[0]));
-    ushort product = mlp_round(scalar * mlp_bf16(down[i]));
+    ushort product = mlp_shared_product(down[i], gate_logit[0]);
     shared[i] = product;
-    final[i] = mlp_round(mlp_bf16(routed[i]) + mlp_bf16(product));
+    final[i] = mlp_bf16_add(routed[i], product);
 }

@@ -46,6 +46,14 @@ fn wider_grouped_packed_preserves_completed_real_weight_mlp() -> Result<()> {
     use crate::package::ExpertRowWorkspace;
 
     let package = Package::open(std::env::var("MOESPRESSO_TEST_PACKAGE")?)?;
+    if package.gguf_model().is_some() {
+        return gguf::tests::check_selected_prefill(
+            &package,
+            &[0, 2],
+            &[17, 65],
+            &[EXPERTS, 93],
+        );
+    }
     let metal = Metal::new()?;
     let status = DeviceStatus::new(&metal)?;
     for capacity in [EXPERTS, 93] {
@@ -115,6 +123,7 @@ fn wider_grouped_packed_preserves_completed_real_weight_mlp() -> Result<()> {
                     &scratch,
                     &dense,
                     &mut candidate_pool,
+                    None,
                     &status,
                 )?;
                 stream.wait()?;

@@ -77,7 +77,9 @@ mod gpu {
     #[cfg(test)]
     use crate::kvarn_pending::PendingKvarnView;
     use crate::metal::{Batch, Binding, Buffer, Metal, Pipeline};
-    use crate::package::{Package, WeightFormat};
+    use crate::package::Package;
+    #[cfg(test)]
+    use crate::package::WeightFormat;
 
     const MSL: &str = include_str!("../kernels/metal/qsa_attention.metal");
     const ONLINE_MSL: &str = include_str!("../kernels/metal/qsa_online.metal");
@@ -146,8 +148,8 @@ mod gpu {
         }
         pub fn new(metal: &Metal, package: &Package, layer: usize) -> Result<Self> {
             ensure!(
-                layer < 48 && layer % 4 == 3,
-                "released QSA uses layers 3, 7, ..., 47"
+                layer == 48 || (layer < 48 && layer % 4 == 3),
+                "released QSA uses layers 3, 7, ..., 47 and the prediction layer"
             );
             let config = &package.architecture()["config"];
             ensure!(
@@ -159,9 +161,9 @@ mod gpu {
             let path = format!("layers.{layer}.mixer.module.o_proj");
             let weight = package.direct_weight(&path)?;
             ensure!(
-                weight.format == WeightFormat::Q6K
+                weight.format.is_quantized_projection()
                     && weight.shape == [HIDDEN, QUERY_HEADS * HEAD_WIDTH],
-                "{path} differs from the released Q6_K QSA output projection"
+                "{path} QSA output projection geometry or storage differs"
             );
             let output_projection = DenseMatvec::new(metal, &weight)?;
             Self::from_projection(metal, output_projection)

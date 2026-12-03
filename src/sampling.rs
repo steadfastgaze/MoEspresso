@@ -16,6 +16,8 @@ use crate::metal::{Binding, Buffer, Metal, Pipeline};
 use crate::package::Package;
 
 const NEG_INF: u16 = 0xff80;
+// Tokens this many nats below the top are summed but not ordered.
+const SPARSE_NEAR: f64 = 10.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SamplingOptions {
@@ -103,8 +105,8 @@ impl SamplingOptions {
 
     /// Read the package's declared generation defaults once at setup time.
     pub fn from_package(package: &Package) -> Result<Self> {
-        let path = package.tokenizer_file("generation_config.json")?;
-        let config: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let config: Value =
+            serde_json::from_slice(&package.tokenizer_bytes("generation_config.json")?)?;
         Self::from_generation_config(&config)
     }
 
@@ -330,6 +332,8 @@ pub fn sampling_host_workspace_bytes(vocabulary: usize) -> Result<u64> {
 
 #[derive(Default)]
 struct SamplingWorkspace {
+    candidates: Vec<(f64, u32)>,
+    exp_table: Vec<f64>,
     adjusted: Vec<u16>,
     logprobs: Vec<u16>,
     presence_seen: Vec<u8>,
@@ -925,6 +929,100 @@ impl Sampler {
         self.options
     }
 
+    /// Draw from a row whose top token is known, without the full preparation
+    /// path. A table of exp over every BF16 word gives the exact normalizer in
+    /// one pass, and only tokens near the top need ordering. Returns None for
+    /// options or rows that need the full path. Speculative rounds use this
+    /// draw, while ordinary decode keeps the seeded path.
+    pub(crate) fn sample_sparse(&mut self, logits_bf16: &[u16], top: u32) -> Result<Option<u32>> {
+        let options = self.options;
+        if options.temperature <= 0.0 || options.presence_penalty != 0.0 || options.top_k != 0 {
+            return Ok(None);
+        }
+        let filtered = options.top_p < 1.0 || options.min_p > 0.0;
+        if !filtered && options.temperature != 1.0 {
+            return Ok(None);
+        }
+        let workspace = &mut self.workspace;
+        if workspace.exp_table.is_empty() {
+            workspace.exp_table = (0..=u16::MAX)
+                .map(|word| f64::from(bf(word)).exp())
+                .collect();
+        }
+        let table = &workspace.exp_table;
+        let maximum = f64::from(bf(*logits_bf16
+            .get(top as usize)
+            .context("top token exceeds row")?));
+        let near = (maximum - SPARSE_NEAR).exp();
+        let candidates = &mut workspace.candidates;
+        candidates.clear();
+        let mut total = 0.0;
+        for (id, &word) in logits_bf16.iter().enumerate() {
+            let weight = table[usize::from(word)];
+            total += weight;
+            if weight >= near {
+                candidates.push((weight, id as u32));
+            }
+        }
+        ensure!(total.is_finite(), "sampling logits must be finite BF16");
+        candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut kept = candidates.len();
+        if options.top_p < 1.0 {
+            let target = options.top_p * total;
+            let mut cumulative = 0.0;
+            let crossing = candidates.iter().position(|&(weight, _)| {
+                cumulative += weight;
+                cumulative >= target
+            });
+            let Some(crossing) = crossing else {
+                return Ok(None);
+            };
+            kept = crossing + 1;
+        }
+        if options.min_p > 0.0 {
+            let lowest = candidates[0].0 * options.min_p;
+            if lowest < near {
+                return Ok(None);
+            }
+            kept = candidates[..kept].partition_point(|&(weight, _)| weight >= lowest);
+        }
+        let candidates = &candidates[..kept.max(1)];
+        let unit = (self.rng.next_u64() >> 11) as f64 * (1.0 / (1u64 << 53) as f64);
+        if !filtered {
+            let target = unit * total;
+            let mut cumulative = 0.0;
+            for &(weight, id) in candidates {
+                cumulative += weight;
+                if cumulative > target {
+                    return Ok(Some(id));
+                }
+            }
+            // The tail keeps vocabulary order after the ordered near tokens.
+            for (id, &word) in logits_bf16.iter().enumerate() {
+                let weight = table[usize::from(word)];
+                if weight < near {
+                    cumulative += weight;
+                    if cumulative > target {
+                        return Ok(Some(id as u32));
+                    }
+                }
+            }
+            return Ok(candidates.last().map(|&(_, id)| id));
+        }
+        let inverse = 1.0 / options.temperature;
+        let scaled = |weight: f64| ((weight.ln() - maximum) * inverse).exp();
+        let total: f64 = candidates.iter().map(|&(weight, _)| scaled(weight)).sum();
+        let target = unit * total;
+        let mut cumulative = 0.0;
+        for &(weight, id) in candidates {
+            cumulative += scaled(weight);
+            if cumulative > target {
+                return Ok(Some(id));
+            }
+        }
+        Ok(candidates.last().map(|&(_, id)| id))
+    }
+
     /// Draw only the token ID, retaining host scratch for the next row.
     /// Diagnostic stage capture remains available through `sample`.
     pub fn sample_id(
@@ -966,8 +1064,15 @@ impl Sampler {
             let weights = &mut self.workspace.weights;
             weights.clear();
             let mut total = 0.0f64;
+            // Below e^-50 a weight cannot move a 53-bit cumulative draw over a
+            // vocabulary of this size, and skipping exp keeps sampling cheap.
             for &word in logprobs {
-                let weight = f64::from(bf(word) - maximum).exp();
+                let relative = bf(word) - maximum;
+                let weight = if relative < -50.0 {
+                    0.0
+                } else {
+                    f64::from(relative).exp()
+                };
                 weights.push(weight);
                 total += weight;
             }
@@ -1482,6 +1587,166 @@ mod tests {
                 assert_eq!(actual, expected);
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod sparse_tests {
+    use super::*;
+    use half::bf16;
+
+    fn options(temperature: f64, top_p: f64, min_p: f64) -> SamplingOptions {
+        SamplingOptions {
+            temperature,
+            top_p,
+            min_p,
+            top_k: 0,
+            presence_penalty: 0.0,
+            presence_context_size: 0,
+        }
+    }
+
+    fn logits() -> Vec<u16> {
+        let mut row = vec![bf16::from_f32(-100.0).to_bits(); 4096];
+        for (id, value) in [(9, 2.0), (70, 1.0), (500, 0.0), (4000, -1.0)] {
+            row[id] = bf16::from_f32(value).to_bits();
+        }
+        row
+    }
+
+    fn frequencies(options: SamplingOptions) -> Result<[f64; 4]> {
+        let mut sampler = Sampler::new(options, 7)?;
+        let row = logits();
+        let draws = 200_000;
+        let mut counts = [0usize; 4];
+        for _ in 0..draws {
+            let token = sampler
+                .sample_sparse(&row, 9)?
+                .context("sparse path applies")?;
+            counts[[9, 70, 500, 4000]
+                .iter()
+                .position(|&id| id == token)
+                .unwrap()] += 1;
+        }
+        Ok(counts.map(|count| count as f64 / draws as f64))
+    }
+
+    fn assert_near(actual: [f64; 4], expected: [f64; 4]) {
+        for (a, e) in actual.iter().zip(expected) {
+            assert!(
+                (a - e).abs() < 0.005,
+                "{actual:?} differs from {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_draws_follow_the_softmax() -> Result<()> {
+        let weights = [2.0f64, 1.0, 0.0, -1.0].map(f64::exp);
+        let total: f64 = weights.iter().sum();
+        assert_near(
+            frequencies(options(1.0, 1.0, 0.0))?,
+            weights.map(|w| w / total),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_top_p_keeps_the_crossing_token_and_renormalizes() -> Result<()> {
+        // Masses are 0.644, 0.237, 0.087 and 0.032, so 0.7 keeps the first two.
+        let (a, b) = (2.0f64.exp(), 1.0f64.exp());
+        assert_near(
+            frequencies(options(1.0, 0.7, 0.0))?,
+            [a / (a + b), b / (a + b), 0.0, 0.0],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_min_p_and_temperature_apply_after_filtering() -> Result<()> {
+        // min_p 0.2 keeps logits within ln(5) = 1.61 of the top, and the
+        // temperature then doubles each gap.
+        let (a, b) = (1.0f64, (-2.0f64).exp());
+        assert_near(
+            frequencies(options(0.5, 1.0, 0.2))?,
+            [a / (a + b), b / (a + b), 0.0, 0.0],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_flat_row_whose_mass_sits_outside_the_near_tokens_uses_the_full_path() -> Result<()> {
+        let mut row = vec![bf16::from_f32(-20.0).to_bits(); 1 << 16];
+        row[9] = bf16::from_f32(0.0).to_bits();
+        let mut sampler = Sampler::new(options(1.0, 0.9, 0.0), 1)?;
+        assert_eq!(sampler.sample_sparse(&row, 9)?, Some(9));
+        for word in &mut row {
+            *word = bf16::from_f32(-2.0).to_bits();
+        }
+        row[9] = bf16::from_f32(9.0).to_bits();
+        assert_eq!(sampler.sample_sparse(&row, 9)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_draws_match_the_reference_filter_and_weights() -> Result<()> {
+        // A logit shape like the model's: a few strong tokens and a long tail.
+        let row: Vec<u16> = (0..2_000u32)
+            .map(|id| {
+                let spread = (id.wrapping_mul(2_654_435_761) >> 20) as f32 / 4096.0;
+                let value = if id < 40 {
+                    6.0 - id as f32 * 0.2
+                } else {
+                    -30.0 * spread
+                };
+                bf16::from_f32(value).to_bits()
+            })
+            .collect();
+        for parameters in [
+            options(1.0, 0.95, 0.0),
+            options(0.7, 0.9, 0.0),
+            options(1.0, 1.0, 0.05),
+        ] {
+            let stages = prepare_cpu_diagnostic(&row, &[], parameters)?;
+            let scaled = stages.scaled_bf16.context("sampling stages are scaled")?;
+            let reference: Vec<f64> = scaled
+                .iter()
+                .map(|&word| f64::from(bf16::from_bits(word).to_f32()).exp())
+                .collect();
+            let total: f64 = reference.iter().sum();
+            let mut sampler = Sampler::new(parameters, 11)?;
+            let draws = 20_000;
+            let mut counts = vec![0usize; row.len()];
+            for _ in 0..draws {
+                let token = sampler
+                    .sample_sparse(&row, 0)?
+                    .context("sparse path applies")?;
+                counts[token as usize] += 1;
+            }
+            for (id, &count) in counts.iter().enumerate() {
+                let expected = reference[id] / total;
+                let actual = count as f64 / draws as f64;
+                assert!(
+                    (actual - expected).abs() < 0.01,
+                    "token {id} drew {actual}, reference {expected}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn options_the_sparse_path_cannot_honor_use_the_full_path() -> Result<()> {
+        let row = logits();
+        let mut greedy = Sampler::new(options(0.0, 1.0, 0.0), 1)?;
+        assert_eq!(greedy.sample_sparse(&row, 9)?, None);
+        let mut top_k = options(1.0, 1.0, 0.0);
+        top_k.top_k = 2;
+        assert_eq!(Sampler::new(top_k, 1)?.sample_sparse(&row, 9)?, None);
+        let mut presence = options(1.0, 1.0, 0.0);
+        presence.presence_penalty = 0.5;
+        assert_eq!(Sampler::new(presence, 1)?.sample_sparse(&row, 9)?, None);
         Ok(())
     }
 }

@@ -20,13 +20,19 @@ Copyright © 2025 Apple Inc.
 
 ggml
 https://github.com/ggml-org/ggml
-Copyright (c) 2023-2024 The ggml authors
+Copyright (c) 2023-2026 The ggml authors
+GGML block codecs and codebooks in src/ggml.rs and src/ggml/tables.rs,
+revision 3cf03257f219afbe7334045ff7c6a06ac68c627d.
 
 ds4.c
 https://github.com/antirez/ds4
 Copyright (c) 2026 The ds4.c authors
 Copyright (c) 2023-2026 The ggml authors
 Copyright (c) 2023 DeepSeek
+GGUF projection, expert and tile kernels, the fused multi-row dense projection
+shape, Qwen draft input stages and the speculative depth policy, revisions ee7e8405232c8971000cc7ba2b945b00bf6d20d3,
+c97964b8aa77034a8e17afb10ca7a686c40ab511 and
+b3f50180ec2c7324892be1f50bc83555ccb8d5e7.
 
 MIT License
 

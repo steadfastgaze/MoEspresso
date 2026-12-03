@@ -14,7 +14,8 @@ pub const METAL_SOURCE: &str = include_str!("../kernels/metal/gdn_batch.metal");
 pub fn next_frontier(frontier: u64, rows: usize) -> Result<u64> {
     ensure!(
         (2..=crate::prefill_capacity::MAX_ROWS).contains(&rows),
-        "GDN batch supports 2 through 4096 rows"
+        "GDN batch supports 2 through {} rows",
+        crate::prefill_capacity::MAX_ROWS
     );
     frontier
         .checked_add(rows as u64)
@@ -27,9 +28,8 @@ mod gpu {
     use crate::dense_batch::DenseBatch;
     use crate::dense_batch::DenseBatchScratch;
     use crate::device_status::DeviceStatus;
-    use crate::gdn::{GdnState, GdnWeights};
+    use crate::gdn::GdnState;
     use crate::metal::{Batch, Binding, Buffer, InFlight, Metal, Pipeline};
-    use crate::package::{DirectWeight, WeightFormat};
     use anyhow::Context;
     use half::bf16;
     use std::collections::BTreeMap;
@@ -50,13 +50,6 @@ mod gpu {
             "{name}: nonfinite BF16 value"
         );
         Ok(())
-    }
-    fn raw(weight: &DirectWeight, shape: &[usize], name: &str) -> Result<()> {
-        ensure!(
-            weight.format == WeightFormat::Bf16 && weight.shape == shape,
-            "{name}: BF16 parameter geometry differs"
-        );
-        finite_bf16(&weight.bytes, shape.iter().product(), name)
     }
     fn read(buffer: &Buffer) -> Result<Vec<u8>> {
         let mut bytes = vec![0; buffer.byte_len()];
@@ -133,6 +126,25 @@ mod gpu {
         }
     }
 
+    /// State one GDN layer needs to undo verified rows: the recurrence after
+    /// each row but the last and the history before the first.
+    pub(crate) struct GdnRollback {
+        pub(crate) recurrent: [Buffer; 2],
+        pub(crate) conv: Buffer,
+    }
+
+    impl GdnRollback {
+        pub(crate) fn new(metal: &Metal) -> Result<Self> {
+            Ok(Self {
+                recurrent: [
+                    metal.shared_buffer(RECURRENT_BYTES)?,
+                    metal.shared_buffer(RECURRENT_BYTES)?,
+                ],
+                conv: metal.shared_buffer(CONV_BYTES)?,
+            })
+        }
+    }
+
     /// One layer's working storage, reused across all GDN layers.
     pub struct GdnBatchScratch {
         capacity: usize,
@@ -190,6 +202,7 @@ mod gpu {
         prepare: Pipeline,
         recurrence: Pipeline,
         recurrence_r4: Pipeline,
+        verify_recurrence: Option<Pipeline>,
         norm_gate: Pipeline,
     }
 
@@ -270,6 +283,7 @@ mod gpu {
             workspace: &mut GdnBatchScratch,
             dense: &DenseBatchScratch,
             status: &DeviceStatus,
+            rollback: Option<&mut GdnRollback>,
         ) -> Result<Buffer> {
             next_frontier(state.frontier()?, rows)?;
             ensure!(
@@ -279,6 +293,10 @@ mod gpu {
             let scratch = &mut workspace.scratch;
             let (old_conv, recurrent) = state.buffers()?;
             let count = (rows as u32).to_le_bytes();
+            let next_conv = match &rollback {
+                Some(rollback) => &rollback.conv,
+                None => &scratch.next_conv,
+            };
             // SAFETY: Scratch is shared only between ordered layers. Each SIMD
             // owner reads and writes exclusive recurrent rows. Convolution
             // history has a distinct destination until its final reader ends.
@@ -287,17 +305,32 @@ mod gpu {
                     .encode_rows_into(batch, hidden, &scratch.qkv, rows, dense)?;
                 self.gate
                     .encode_rows_into(batch, hidden, &scratch.gate, rows, dense)?;
-                self.beta
-                    .encode_rows_into(batch, hidden, &scratch.beta_logits, rows, dense)?;
-                self.decay
-                    .encode_rows_into(batch, hidden, &scratch.decay_logits, rows, dense)?;
+                if !self.beta.encode_dual_verifier(
+                    &self.decay,
+                    batch,
+                    hidden,
+                    &scratch.beta_logits,
+                    &scratch.decay_logits,
+                    rows,
+                    dense,
+                )? {
+                    self.beta
+                        .encode_rows_into(batch, hidden, &scratch.beta_logits, rows, dense)?;
+                    self.decay.encode_rows_into(
+                        batch,
+                        hidden,
+                        &scratch.decay_logits,
+                        rows,
+                        dense,
+                    )?;
+                }
                 let conv = [
                     &scratch.qkv,
                     old_conv,
                     &self.conv_weight,
                     &scratch.conv,
                     &scratch.activated,
-                    &scratch.next_conv,
+                    next_conv,
                 ]
                 .map(|buffer| Binding { buffer, offset: 0 });
                 batch.dispatch_1d_with_inline(
@@ -332,18 +365,51 @@ mod gpu {
                     &scratch.recurrence,
                 ]
                 .map(|buffer| Binding { buffer, offset: 0 });
-                let (scan, threads) = if rows > 8 {
-                    (&self.recurrence_r4, 32)
+                if let Some(rollback) = &rollback {
+                    ensure!((2..=3).contains(&rows), "GDN rollback row count differs");
+                    let verify = self
+                        .verify_recurrence
+                        .as_ref()
+                        .context("GDN rollback requires the GGUF recurrence")?;
+                    let bindings = [
+                        recurrence[0],
+                        recurrence[1],
+                        recurrence[2],
+                        recurrence[3],
+                        recurrence[4],
+                        recurrence[5],
+                        recurrence[6],
+                        recurrence[7],
+                        Binding {
+                            buffer: &rollback.recurrent[0],
+                            offset: 0,
+                        },
+                        Binding {
+                            buffer: &rollback.recurrent[1],
+                            offset: 0,
+                        },
+                    ];
+                    batch.dispatch_1d_with_inline(
+                        verify,
+                        &bindings,
+                        &[&count],
+                        48 * 32 * 128,
+                        128,
+                    )?;
                 } else {
-                    (&self.recurrence, 128)
-                };
-                batch.dispatch_1d_with_inline(
-                    scan,
-                    &recurrence,
-                    &[&count],
-                    48 * 32 * threads,
-                    threads,
-                )?;
+                    let (scan, threads) = if rows > 8 {
+                        (&self.recurrence_r4, 32)
+                    } else {
+                        (&self.recurrence, 128)
+                    };
+                    batch.dispatch_1d_with_inline(
+                        scan,
+                        &recurrence,
+                        &[&count],
+                        48 * 32 * threads,
+                        threads,
+                    )?;
+                }
                 let norm = [
                     &scratch.recurrence,
                     &scratch.gate,
@@ -362,20 +428,35 @@ mod gpu {
                 )?;
             }
             status.encode_f32(batch, recurrent)?;
-            status.encode_bf16(batch, &scratch.next_conv)?;
-            state.stage_chunk_history(&mut scratch.next_conv)?;
-            Ok(scratch.output.clone())
+            let output = scratch.output.clone();
+            match rollback {
+                Some(rollback) => {
+                    status.encode_bf16(batch, &rollback.conv)?;
+                    state.stage_chunk_history(&mut rollback.conv)?;
+                }
+                None => {
+                    status.encode_bf16(batch, &scratch.next_conv)?;
+                    state.stage_chunk_history(&mut scratch.next_conv)?;
+                }
+            }
+            Ok(output)
         }
         pub(crate) fn from_decode(metal: &Metal, source: &crate::gdn::GdnCell) -> Result<Self> {
             let weights = source.shared_weights();
+            let gguf_tiled = weights.gguf_tiled;
             let [qkv, gate, beta, decay, output] = weights.matrices;
             let source = format!(
                 "{}\n{}",
                 include_str!("../kernels/metal/gdn.metal"),
                 METAL_SOURCE
             );
-            let pipeline = |name, threads| -> Result<Pipeline> {
-                let p = metal.compile_msl_strict(&source, name)?;
+            let pipeline = |name: &str, threads| -> Result<Pipeline> {
+                let function = if gguf_tiled {
+                    format!("{name}_gguf")
+                } else {
+                    name.to_owned()
+                };
+                let p = metal.compile_msl_strict(&source, &function)?;
                 ensure!(
                     p.max_threads_per_threadgroup() >= threads,
                     "GDN batch threadgroup unsupported"
@@ -398,64 +479,9 @@ mod gpu {
                 prepare: pipeline("gdn_batch_prepare", 32)?,
                 recurrence: pipeline("gdn_batch_recurrence", 128)?,
                 recurrence_r4: pipeline("gdn_batch_recurrence_r4", 32)?,
-                norm_gate: pipeline("gdn_norm_gate", 32)?,
-            })
-        }
-        pub fn new(metal: &Metal, weights: GdnWeights<'_>) -> Result<Self> {
-            for (weight, shape, name) in [
-                (weights.qkv, [CONV, HIDDEN], "qkv"),
-                (weights.gate, [VALUE, HIDDEN], "gate"),
-                (weights.beta, [HEADS, HIDDEN], "beta"),
-                (weights.decay, [HEADS, HIDDEN], "decay"),
-                (weights.output, [HIDDEN, VALUE], "output"),
-            ] {
-                ensure!(
-                    weight.format == WeightFormat::Q6K && weight.shape == shape,
-                    "GDN {name}: Q6_K projection geometry differs"
-                );
-            }
-            ensure!(
-                weights.conv.format == WeightFormat::Bf16
-                    && (weights.conv.shape == [CONV, 1, 4] || weights.conv.shape == [CONV, 4, 1]),
-                "GDN convolution parameter geometry differs"
-            );
-            finite_bf16(&weights.conv.bytes, CONV * 4, "GDN convolution weight")?;
-            raw(weights.a_log, &[HEADS], "GDN A_log")?;
-            raw(weights.dt_bias, &[HEADS], "GDN dt_bias")?;
-            raw(weights.norm, &[128], "GDN norm")?;
-            ensure!(
-                weights.eps.is_finite() && weights.eps > 0.0,
-                "GDN epsilon must be finite and positive"
-            );
-            let source = format!(
-                "{}\n{}",
-                include_str!("../kernels/metal/gdn.metal"),
-                METAL_SOURCE
-            );
-            let pipeline = |name, threads| -> Result<Pipeline> {
-                let p = metal.compile_msl_strict(&source, name)?;
-                ensure!(
-                    p.max_threads_per_threadgroup() >= threads,
-                    "GDN batch threadgroup unsupported"
-                );
-                Ok(p)
-            };
-            Ok(Self {
-                metal: metal.clone(),
-                qkv: DenseBatch::new(metal, weights.qkv)?,
-                gate: DenseBatch::new(metal, weights.gate)?,
-                beta: DenseBatch::new(metal, weights.beta)?,
-                decay: DenseBatch::new(metal, weights.decay)?,
-                output: DenseBatch::new(metal, weights.output)?,
-                conv_weight: upload(metal, &weights.conv.bytes)?,
-                a_log: upload(metal, &weights.a_log.bytes)?,
-                dt_bias: upload(metal, &weights.dt_bias.bytes)?,
-                norm_weight: upload(metal, &weights.norm.bytes)?,
-                eps: upload(metal, &weights.eps.to_le_bytes())?,
-                conv: pipeline("gdn_batch_conv", 128)?,
-                prepare: pipeline("gdn_batch_prepare", 32)?,
-                recurrence: pipeline("gdn_batch_recurrence", 128)?,
-                recurrence_r4: pipeline("gdn_batch_recurrence_r4", 32)?,
+                verify_recurrence: gguf_tiled
+                    .then(|| pipeline("gdn_verify_recurrence", 128))
+                    .transpose()?,
                 norm_gate: pipeline("gdn_norm_gate", 32)?,
             })
         }
@@ -566,6 +592,8 @@ mod gpu {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) use gpu::GdnRollback;
+#[cfg(target_os = "macos")]
 pub use gpu::{GdnBatch, GdnBatchOutput, GdnBatchScratch, GdnBatchStages, PendingGdnBatch};
 
 #[cfg(test)]
@@ -576,9 +604,10 @@ mod tests {
         assert_eq!(next_frontier(7, 64).unwrap(), 71);
         assert_eq!(next_frontier(0, 512).unwrap(), 512);
         assert_eq!(next_frontier(17, 4096).unwrap(), 4113);
+        assert_eq!(next_frontier(17, 8192).unwrap(), 8209);
         assert_eq!(next_frontier(7, 2).unwrap(), 9);
         assert_eq!(next_frontier(7, 3).unwrap(), 10);
-        for rows in [0, 1, 4097, usize::MAX] {
+        for rows in [0, 1, crate::prefill_capacity::MAX_ROWS + 1, usize::MAX] {
             assert!(next_frontier(0, rows).is_err());
         }
         assert!(next_frontier(u64::MAX - 63, 64).is_err());

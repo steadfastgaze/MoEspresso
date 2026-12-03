@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,7 +12,11 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 mod direct;
+mod expert_source;
+use expert_source::ExpertSource;
+pub(crate) mod gguf;
 mod hotlist;
+pub(crate) use direct::SmallParameter;
 pub use direct::{DirectHeader, DirectWeight, WeightFormat};
 pub use hotlist::ExpertHotlist;
 
@@ -126,11 +130,33 @@ pub struct Package {
     architecture: Value,
     tokenizer: Value,
     ple_provider: Option<Value>,
+    gguf: Option<Box<gguf::qwen::Model>>,
 }
 
 impl Package {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref();
+        if root.is_file() {
+            let model = gguf::qwen::Model::open(root)?;
+            return Ok(Self {
+                root: root.to_owned(),
+                artifact_id: model
+                    .files
+                    .metadata
+                    .get("general.name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Qwen4-exp GGUF")
+                    .to_owned(),
+                manifest_digest: model.files.cache_manifest_digest(),
+                files: BTreeMap::new(),
+                experts: Vec::new(),
+                direct: BTreeMap::new(),
+                architecture: model.architecture.clone(),
+                tokenizer: Value::Null,
+                ple_provider: Some(model.ple_provider.clone()),
+                gguf: Some(Box::new(model)),
+            });
+        }
         let mut manifest_bytes = Vec::new();
         File::open(root.join("package_manifest.json"))
             .context("open package manifest")?
@@ -193,13 +219,21 @@ impl Package {
             architecture: manifest.architecture,
             tokenizer: manifest.tokenizer,
             ple_provider: manifest.ple_provider,
+            gguf: None,
         })
     }
 
-    /// Content identity of the manifest bytes, independent of package location.
-    /// This does not independently verify the declared weight payloads.
+    /// Native packages identify manifest bytes independently of their location,
+    /// while GGUF additionally binds the headers to a conservative local
+    /// filesystem generation. Neither identity independently verifies weight
+    /// payload bytes.
     pub fn manifest_digest(&self) -> [u8; 32] {
         self.manifest_digest
+    }
+
+    /// GGUF-specific storage and numerical conventions, when present.
+    pub fn gguf_model(&self) -> Option<&gguf::qwen::Model> {
+        self.gguf.as_deref()
     }
 
     /// Declared PLE storage contract, interpreted by the model's PLE reader.
@@ -213,6 +247,10 @@ impl Package {
 
     /// Resolve one tokenizer asset declared separately from the weight files.
     pub fn tokenizer_file(&self, name: &str) -> Result<PathBuf> {
+        ensure!(
+            self.gguf.is_none(),
+            "GGUF tokenizer assets are embedded; read tokenizer bytes"
+        );
         ensure!(
             self.tokenizer["has_tokenizer"] == true,
             "package has no tokenizer"
@@ -239,6 +277,15 @@ impl Package {
         Ok(path)
     }
 
+    /// Read a validated package file or an embedded GGUF tokenizer asset.
+    pub fn tokenizer_bytes(&self, name: &str) -> Result<Vec<u8>> {
+        if let Some(model) = self.gguf_model() {
+            model.tokenizer_asset(name)
+        } else {
+            std::fs::read(self.tokenizer_file(name)?).map_err(Into::into)
+        }
+    }
+
     /// Resolve a file explicitly listed by the package without reading it.
     pub fn declared_file(&self, path: &str) -> Result<(PathBuf, u64)> {
         let relative = relative_path(path)?;
@@ -249,8 +296,33 @@ impl Package {
         Ok((self.root.join(relative), size))
     }
 
+    /// Whether the GGUF file declares the prediction block that drafts tokens.
+    pub fn has_prediction_block(&self) -> bool {
+        self.gguf_model()
+            .is_some_and(|model| model.prediction_experts.is_some())
+    }
+
+    /// Resolve the GGUF prediction block's experts when the file declares one.
+    pub fn prediction_expert_layer(&self) -> Result<ExpertLayer> {
+        let model = self
+            .gguf_model()
+            .context("prediction requires a GGUF model")?;
+        let experts = model
+            .prediction_experts
+            .as_ref()
+            .context("GGUF model has no prediction block")?;
+        Ok(gguf_expert_layer(experts, model.experts.len()))
+    }
+
     /// Resolve one layer's declared bundle, validating header geometry without loading weights.
     pub fn expert_layer(&self, layer: usize) -> Result<ExpertLayer> {
+        if let Some(model) = self.gguf_model() {
+            let experts = model
+                .experts
+                .get(layer)
+                .context("GGUF expert layer exceeds trunk")?;
+            return Ok(gguf_expert_layer(experts, layer));
+        }
         let tensors: Vec<_> = self
             .experts
             .iter()
@@ -315,14 +387,16 @@ impl Package {
         ensure!(end <= *expected_size, "bundle exceeds shard length");
         let projections = validate_geometry(&geometry, &tensors)?;
         Ok(ExpertLayer {
-            file: Arc::new(file),
-            #[cfg(unix)]
-            file_identity: file_identity(&file_metadata),
-            path,
+            source: ExpertSource::Bundle {
+                file: Arc::new(file),
+                #[cfg(unix)]
+                identity: file_identity(&file_metadata),
+                path,
+                data_start: data_start + tensor.data_offsets[0],
+            },
             layer,
             num_experts: geometry.num_experts,
             row_bytes: geometry.row_bytes,
-            data_start: data_start + tensor.data_offsets[0],
             projections,
         })
     }
@@ -377,6 +451,8 @@ struct TensorHeader {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectionLayout {
     pub codec: String,
+    /// Original GGML codec, absent for native IQ_K relayout streams.
+    pub ggml_codec: Option<crate::ggml::Codec>,
     pub out_features: usize,
     pub logical_in_features: usize,
     pub stored_in_features: usize,
@@ -395,43 +471,55 @@ impl ProjectionLayout {
     }
 }
 
+fn gguf_expert_layer(experts: &gguf::qwen::Experts, layer: usize) -> ExpertLayer {
+    let mut offset = 0;
+    let projections = std::array::from_fn(|index| {
+        let source = &experts.projections[index];
+        let codec = experts.codecs[index];
+        let nbytes = experts.bytes_per_expert[index];
+        let projection = ProjectionLayout {
+            codec: format!("{codec:?}"),
+            ggml_codec: Some(codec),
+            out_features: source.tensor().shape[1] as usize,
+            logical_in_features: if index == 2 { 640 } else { 2560 },
+            stored_in_features: source.tensor().shape[0] as usize,
+            offset,
+            nbytes,
+        };
+        offset += nbytes;
+        projection
+    });
+    ExpertLayer {
+        source: ExpertSource::Gguf(experts.projections.clone()),
+        layer,
+        num_experts: 512,
+        row_bytes: offset,
+        projections,
+    }
+}
+
 #[derive(Clone)]
 pub struct ExpertLayer {
     // Bind positional reads to the descriptor whose header was validated.
     // Cloned metadata shares the descriptor without duplicating it.
-    file: Arc<File>,
-    #[cfg(unix)]
-    file_identity: (u64, u64),
-    path: PathBuf,
+    source: ExpertSource,
     pub layer: usize,
     pub num_experts: usize,
     pub row_bytes: usize,
-    data_start: u64,
     projections: [ProjectionLayout; 3],
 }
 
 impl ExpertLayer {
     #[cfg(unix)]
     pub fn read_row_into(&self, expert: usize, bytes: &mut [u8]) -> Result<()> {
-        read_expert_row(
-            &self.file,
-            self.num_experts,
-            self.row_bytes,
-            self.data_start,
-            expert,
-            bytes,
-        )
+        self.source
+            .read_into(self.num_experts, self.row_bytes, expert, bytes)
     }
     pub(crate) fn same_source(&self, other: &Self) -> bool {
-        let same_file = Arc::ptr_eq(&self.file, &other.file);
-        #[cfg(unix)]
-        let same_file = same_file || self.file_identity == other.file_identity;
-        same_file
-            && self.path == other.path
+        self.source.same_source(&other.source)
             && self.layer == other.layer
             && self.num_experts == other.num_experts
             && self.row_bytes == other.row_bytes
-            && self.data_start == other.data_start
             && self.projections == other.projections
     }
 
@@ -439,23 +527,15 @@ impl ExpertLayer {
         &self.projections[projection.index()]
     }
 
+    /// Q4_K gate/up with MXFP4 down: every block of the Q4 GGUF and the
+    /// prediction block of either GGUF.
+    pub fn has_q4_codecs(&self) -> bool {
+        self.projection(Projection::Gate).ggml_codec == Some(crate::ggml::Codec::Q4K)
+    }
+
     pub fn read_row(&self, expert: usize) -> Result<Vec<u8>> {
-        ensure!(expert < self.num_experts, "expert ID out of range");
-        let offset = self
-            .data_start
-            .checked_add(checked_mul(expert, self.row_bytes)? as u64)
-            .context("expert offset overflow")?;
-        let mut file = File::open(&self.path)?;
-        #[cfg(unix)]
-        ensure!(
-            file_identity(&file.metadata()?) == self.file_identity,
-            "expert bundle path no longer names the validated file"
-        );
-        file.seek(SeekFrom::Start(offset))?;
-        let mut bytes = vec![0; self.row_bytes];
-        file.read_exact(&mut bytes)
-            .context("read complete expert row")?;
-        Ok(bytes)
+        self.source
+            .read_allocating(self.num_experts, self.row_bytes, expert)
     }
 }
 
@@ -466,34 +546,11 @@ fn file_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
 }
 
 #[cfg(all(test, unix))]
+mod gguf_reader_tests;
+#[cfg(all(test, unix))]
+mod gguf_storage_tests;
+#[cfg(all(test, unix))]
 mod reader_tests;
-
-#[cfg(unix)]
-fn read_expert_row(
-    file: &File,
-    experts: usize,
-    row_bytes: usize,
-    data_start: u64,
-    expert: usize,
-    bytes: &mut [u8],
-) -> Result<()> {
-    use std::os::unix::fs::FileExt;
-    ensure!(expert < experts, "expert ID out of range");
-    ensure!(
-        bytes.len() == row_bytes,
-        "expert row destination length differs"
-    );
-    let offset = data_start
-        .checked_add(checked_mul(expert, row_bytes)? as u64)
-        .context("expert offset overflow")?;
-    offset
-        .checked_add(row_bytes as u64)
-        .context("expert row end overflow")?;
-    // Positional exact reads retry interruptions and short reads. A failed row
-    // stays unpublished regardless of bytes already written into staging.
-    file.read_exact_at(bytes, offset)
-        .context("read complete expert row")
-}
 
 fn validate_geometry(g: &Geometry, tensors: &[&ExpertTensor]) -> Result<[ProjectionLayout; 3]> {
     ensure!(g.num_experts > 0 && g.row_bytes > 0, "empty expert bundle");
@@ -581,6 +638,7 @@ fn validate_geometry(g: &Geometry, tensors: &[&ExpertTensor]) -> Result<[Project
         );
         layouts.push(ProjectionLayout {
             codec: p.iqk_codec.clone(),
+            ggml_codec: None,
             out_features: p.blocks.shape[0],
             logical_in_features: p.logical_in_features,
             stored_in_features: p.stored_in_features,
@@ -693,6 +751,7 @@ mod tests {
     fn projection_cannot_read_outside_row() {
         let p = ProjectionLayout {
             codec: "iq2_k".into(),
+            ggml_codec: None,
             out_features: 1,
             logical_in_features: 256,
             stored_in_features: 256,

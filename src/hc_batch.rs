@@ -6,8 +6,8 @@ mod gpu {
     use half::bf16;
 
     use crate::dense_batch::{DenseBatch, DenseBatchScratch};
+    use crate::kquant::DenseWire;
     use crate::metal::{Batch, Binding, Buffer, Metal, Pipeline};
-    use crate::package::{Package, WeightFormat};
 
     const SOURCE: &str = include_str!("../kernels/metal/hc_batch.metal");
     const WIDTH: usize = 2560;
@@ -93,6 +93,9 @@ mod gpu {
         norm: Pipeline,
         front: Pipeline,
         mix: Pipeline,
+        verify_up_mix: Option<[Pipeline; 2]>,
+        verify_norm_inject: Option<Pipeline>,
+        verify_down: Option<[Pipeline; 2]>,
     }
 
     /// Each buffer is retained by the submitted batch until completion.
@@ -183,7 +186,15 @@ mod gpu {
         }
         pub(crate) fn from_decode(metal: &Metal, source: &crate::hc::HcBlock) -> Result<Self> {
             let weights = source.shared_weights();
-            let norm = metal.compile_msl_strict(SOURCE, "hc_batch_norm")?;
+            let gguf_source = format!("{}\n{}", SOURCE, crate::hc::GGUF_SOURCE);
+            let norm = metal.compile_msl_strict(
+                crate::hc::NORM_SOURCE,
+                if weights.gamma {
+                    "hc_batch_norm_gamma"
+                } else {
+                    "hc_batch_norm"
+                },
+            )?;
             let front = metal.compile_msl_strict(SOURCE, "hc_batch_front")?;
             let mix = metal.compile_msl_strict(SOURCE, "hc_batch_mix")?;
             ensure!(
@@ -192,87 +203,42 @@ mod gpu {
                     && mix.max_threads_per_threadgroup() >= 256,
                 "unsupported HC batch threadgroups"
             );
-            Ok(Self {
-                metal: metal.clone(),
-                down: DenseBatch::from_matrix(weights.down)?,
-                up: DenseBatch::from_matrix(weights.up)?,
-                injection: weights.injection.map(DenseBatch::from_matrix).transpose()?,
-                norm_weight: weights.norm,
-                epsilon: weights.epsilon,
-                norm,
-                front,
-                mix,
-            })
-        }
-        pub fn new(
-            metal: &Metal,
-            package: &Package,
-            prefix: &str,
-            with_injection: bool,
-            eps: f32,
-        ) -> Result<Self> {
-            ensure!(
-                eps.is_finite() && eps > 0.0,
-                "HC epsilon must be positive and finite"
-            );
-            let matrix = |name: &str, format, shape: [usize; 2]| -> Result<DenseBatch> {
-                let weight = package.direct_weight(&format!("{prefix}.{name}"))?;
-                ensure!(
-                    weight.format == format && weight.shape == shape,
-                    "HC batch {name} has unsupported geometry"
-                );
-                DenseBatch::new(metal, &weight)
-            };
-            let down = matrix(
-                "input_mix_weight_down",
-                WeightFormat::Q6K,
-                [LOWRANK, EXPANDED],
-            )?;
-            let up = matrix(
-                "input_mix_weight_up",
-                WeightFormat::Q8_0,
-                [EXPANDED, LOWRANK],
-            )?;
-            let injection = with_injection
-                .then(|| matrix("block_inject_weight", WeightFormat::Q6K, [4, EXPANDED]))
+            let up = DenseBatch::from_matrix(weights.up)?;
+            let verify_up_mix = (weights.gamma && up.geometry().wire() == DenseWire::F16)
+                .then(|| -> Result<_> {
+                    Ok([
+                        metal.compile_msl_strict(&gguf_source, "hc_verify_up_mix")?,
+                        metal.compile_msl_strict(&gguf_source, "hc_verify_up_mix3")?,
+                    ])
+                })
                 .transpose()?;
-            let weight = package.direct_weight(&format!("{prefix}.hc_norm"))?;
-            ensure!(
-                weight.format == WeightFormat::Bf16 && weight.shape == [EXPANDED],
-                "HC norm geometry differs"
-            );
-            ensure!(
-                weight
-                    .bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .all(|v| bf16::from_bits(u16::from_le_bytes(*v)).is_finite()),
-                "HC norm weight contains nonfinite values"
-            );
-            let norm_weight = metal.shared_buffer(EXPANDED * 2)?;
-            norm_weight.write_bytes(0, &weight.bytes)?;
-            let epsilon = metal.shared_buffer(4)?;
-            epsilon.write_bytes(0, &eps.to_le_bytes())?;
-            let norm = metal.compile_msl_strict(SOURCE, "hc_batch_norm")?;
-            let front = metal.compile_msl_strict(SOURCE, "hc_batch_front")?;
-            let mix = metal.compile_msl_strict(SOURCE, "hc_batch_mix")?;
-            ensure!(
-                norm.max_threads_per_threadgroup() >= 640
-                    && front.max_threads_per_threadgroup() >= 64
-                    && mix.max_threads_per_threadgroup() >= 256,
-                "unsupported HC batch threadgroups"
-            );
+            let injection = weights.injection.map(DenseBatch::from_matrix).transpose()?;
+            let verify_norm_inject = (verify_up_mix.is_some() && injection.is_some())
+                .then(|| metal.compile_msl_strict(&gguf_source, "hc_verify_norm_inject"))
+                .transpose()?;
+            let down = DenseBatch::from_matrix(weights.down)?;
+            let verify_down = (verify_norm_inject.is_some()
+                && down.geometry().wire() == DenseWire::F16)
+                .then(|| -> Result<_> {
+                    Ok([
+                        metal.compile_msl_strict(&gguf_source, "hc_verify_down")?,
+                        metal.compile_msl_strict(&gguf_source, "hc_verify_down3")?,
+                    ])
+                })
+                .transpose()?;
             Ok(Self {
                 metal: metal.clone(),
                 down,
                 up,
                 injection,
-                norm_weight,
-                epsilon,
+                norm_weight: weights.norm,
+                epsilon: weights.epsilon,
                 norm,
                 front,
                 mix,
+                verify_up_mix,
+                verify_norm_inject,
+                verify_down,
             })
         }
 
@@ -314,7 +280,8 @@ mod gpu {
         ) -> Result<HcBatchOutput> {
             ensure!(
                 (2..=scratch.capacity).contains(&rows),
-                "HC batch supports 2 through 4096 rows"
+                "HC batch supports 2 through {} rows",
+                scratch.capacity
             );
             ensure!(
                 input.byte_len() >= rows * EXPANDED * 2,
@@ -350,49 +317,99 @@ mod gpu {
             // SAFETY: Fixed row bounds and disjoint allocations cover every
             // kernel index. The batch retains intermediates and orders stages.
             unsafe {
-                batch.dispatch_1d_with_inline(
-                    &self.norm,
-                    &[
-                        input,
-                        &self.norm_weight,
-                        pending_output,
-                        pending_injection,
-                        normalized,
-                        updated,
-                        &self.epsilon,
-                    ]
-                    .map(|buffer| Binding { buffer, offset: 0 }),
-                    &[&flags],
-                    rows * 640,
-                    640,
-                )?;
-                self.down
-                    .encode_rows_into(batch, normalized, projected_down, rows, dense)?;
-                if let Some(project) = &self.injection {
-                    project.encode_rows_into(
-                        batch,
-                        normalized,
-                        projected_injection,
-                        rows,
-                        dense,
+                let bind = |buffer| Binding { buffer, offset: 0 };
+                let verify = rows <= 3 && dense.verifier();
+                let folded = match (&self.verify_norm_inject, &self.verify_down, &self.injection) {
+                    (Some(norm), Some(down), Some(project)) if verify => {
+                        batch.dispatch_1d_with_inline(
+                            norm,
+                            &[
+                                bind(input),
+                                bind(&self.norm_weight),
+                                bind(pending_output),
+                                bind(pending_injection),
+                                bind(normalized),
+                                bind(updated),
+                                bind(&self.epsilon),
+                                project.weight_binding(),
+                                bind(injection),
+                            ],
+                            &[&flags],
+                            rows * 640,
+                            640,
+                        )?;
+                        batch.dispatch_1d(
+                            &down[rows - 2],
+                            &[self.down.weight_binding(), bind(normalized), bind(lowrank)],
+                            LOWRANK / 4 * 64,
+                            64,
+                        )?;
+                        true
+                    }
+                    _ => false,
+                };
+                if !folded {
+                    batch.dispatch_1d_with_inline(
+                        &self.norm,
+                        &[
+                            input,
+                            &self.norm_weight,
+                            pending_output,
+                            pending_injection,
+                            normalized,
+                            updated,
+                            &self.epsilon,
+                        ]
+                        .map(bind),
+                        &[&flags],
+                        rows * 640,
+                        640,
+                    )?;
+                    self.down
+                        .encode_rows_into(batch, normalized, projected_down, rows, dense)?;
+                    if let Some(project) = &self.injection {
+                        project.encode_rows_into(
+                            batch,
+                            normalized,
+                            projected_injection,
+                            rows,
+                            dense,
+                        )?;
+                    }
+                    batch.dispatch_1d_with_inline(
+                        &self.front,
+                        &[projected_down, projected_injection, lowrank, injection].map(bind),
+                        &[&flags],
+                        rows * LOWRANK,
+                        64,
                     )?;
                 }
-                batch.dispatch_1d_with_inline(
-                    &self.front,
-                    &[projected_down, projected_injection, lowrank, injection]
-                        .map(|buffer| Binding { buffer, offset: 0 }),
-                    &[&flags],
-                    rows * LOWRANK,
-                    64,
-                )?;
-                self.up
-                    .encode_rows_into(batch, lowrank, projected_up, rows, dense)?;
-                batch.dispatch_1d(
-                    &self.mix,
-                    &[projected_up, normalized, mixed].map(|buffer| Binding { buffer, offset: 0 }),
-                    rows * WIDTH,
-                    256,
-                )?;
+                match self.verify_up_mix.as_ref() {
+                    Some(up_mix) if verify => {
+                        batch.dispatch_1d(
+                            &up_mix[rows - 2],
+                            &[
+                                bind(lowrank),
+                                self.up.weight_binding(),
+                                bind(normalized),
+                                bind(mixed),
+                            ],
+                            WIDTH / 2 * 64,
+                            64,
+                        )?;
+                    }
+                    _ => {
+                        self.up
+                            .encode_rows_into(batch, lowrank, projected_up, rows, dense)?;
+                        batch.dispatch_1d(
+                            &self.mix,
+                            &[projected_up, normalized, mixed]
+                                .map(|buffer| Binding { buffer, offset: 0 }),
+                            rows * WIDTH,
+                            256,
+                        )?;
+                    }
+                }
             }
             Ok(HcBatchOutput {
                 updated: updated.clone(),
@@ -415,7 +432,8 @@ mod gpu {
         ) -> Result<HcBatchStages> {
             ensure!(
                 (2..=crate::prefill_capacity::MAX_ROWS).contains(&rows),
-                "HC batch supports 2 through 4096 rows"
+                "HC batch supports 2 through {} rows",
+                crate::prefill_capacity::MAX_ROWS
             );
             checked_words(residual, rows * EXPANDED)?;
             if let Some((output, injection)) = pending {

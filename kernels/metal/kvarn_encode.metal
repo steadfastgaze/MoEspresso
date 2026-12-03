@@ -272,9 +272,11 @@ kernel void kvarn_prepare_seal(
     uint channel [[thread_position_in_threadgroup]]
 ) {
     const uint head = token_head / 128u;
+    const uint physical_head = head % 2u;
+    const uint record = head / 2u;
     const uint token = token_head % 128u;
-    const uint slot = (tile_start[0] + token - 128u) % 8320u;
-    const uint index = (head * 8320u + slot) * 256u + channel;
+    const uint slot = (tile_start[0] + record * 128u + token - 128u) % 8320u;
+    const uint index = (physical_head * 8320u + slot) * 256u + channel;
     threadgroup float k[256];
     threadgroup float v[256];
     k[channel] = as_type<float>(uint(tail_keys[index]) << 16u);

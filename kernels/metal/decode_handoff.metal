@@ -13,3 +13,14 @@ kernel void export_decode_routes(
     mailbox[20] = changed[0];
     mailbox[21] = atomic_load_explicit(status, memory_order_relaxed);
 }
+
+kernel void export_verify_routes(
+    const device uint* ids [[buffer(0)]],
+    const device atomic_uint* status [[buffer(1)]],
+    device uint* mailbox [[buffer(2)]],
+    constant uint& pairs [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]) {
+    if (tid != 0) return;
+    for (uint i = 0; i < pairs; ++i) mailbox[i] = ids[i];
+    mailbox[30] = atomic_load_explicit(status, memory_order_relaxed);
+}

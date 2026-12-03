@@ -1,7 +1,7 @@
 //! Selected-row PLE lookup and one-token Qwen PLE state.
 //!
 //! The table is kept on disk. Each decode step reads only its sixteen selected
-//! BF16 rows and returns a candidate state for the caller to commit.
+//! rows and returns a candidate state for the caller to commit.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -12,7 +12,9 @@ use half::bf16;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::package::{Package, WeightFormat};
+use crate::package::Package;
+
+pub(crate) mod parameters;
 
 const EOS: u32 = 248_044;
 const VOCAB: u32 = 248_320;
@@ -147,14 +149,51 @@ struct Shard {
     file: File,
 }
 
-/// Manifest-bound direct-row reader. The 128 files are opened, never mapped or expanded.
+/// Retained-source row reader that keeps PLE tensors on SSD and reads selected rows on demand.
 pub struct PleRows {
     component: PleComponent,
     shards: Vec<Shard>,
+    gguf: Option<crate::package::gguf::TensorSource>,
 }
 
 impl PleRows {
     pub fn new(package: &Package) -> Result<Self> {
+        if let Some(model) = package.gguf_model() {
+            let p = &model.ple_provider;
+            let numbers = |name: &str| -> Result<Vec<u64>> {
+                p[name]
+                    .as_array()
+                    .context("missing GGUF PLE array")?
+                    .iter()
+                    .map(|v| v.as_u64().context("invalid GGUF PLE array entry"))
+                    .collect()
+            };
+            let padded_rows = p["padded_rows"]
+                .as_u64()
+                .context("missing GGUF PLE row count")?;
+            return Ok(Self {
+                component: PleComponent {
+                    schema: "qwen4_gguf_ple_v1".into(),
+                    layer_index: 1,
+                    dtype: "Bf16".into(),
+                    row_width: ROW_WIDTH,
+                    row_bytes: ROW_WIDTH * 2,
+                    logical_rows: p["logical_rows"]
+                        .as_u64()
+                        .context("missing GGUF PLE logical rows")?,
+                    padded_rows,
+                    rows_per_shard: padded_rows,
+                    ngram_size: 3,
+                    heads_per_ngram: 8,
+                    multipliers: numbers("multipliers")?,
+                    table_sizes: numbers("table_sizes")?,
+                    table_offsets: numbers("table_offsets")?,
+                    shards: Vec::new(),
+                },
+                shards: Vec::new(),
+                gguf: Some(model.ple.clone()),
+            });
+        }
         let value = package
             .ple_provider()
             .context("package has no PLE provider")?;
@@ -235,7 +274,11 @@ impl PleRows {
             );
             shards.push(Shard { file });
         }
-        Ok(Self { component, shards })
+        Ok(Self {
+            component,
+            shards,
+            gguf: None,
+        })
     }
 
     /// Return physical row IDs in bigram-head then trigram-head order.
@@ -271,21 +314,25 @@ impl PleRows {
 
     /// Read exactly 16 selected rows, preserving head order and BF16 bits.
     pub fn lookup(&mut self, row_ids: &[u64; HEADS]) -> Result<Vec<u16>> {
-        let mut bytes = vec![0u8; HEADS * self.component.row_bytes];
-        for (head, &row) in row_ids.iter().enumerate() {
-            ensure!(
-                row < self.component.logical_rows,
-                "PLE row exceeds logical range"
-            );
+        ensure!(
+            row_ids.iter().all(|&row| row < self.component.logical_rows),
+            "PLE row exceeds logical range"
+        );
+        let row_bytes = self.component.row_bytes;
+        let mut bytes = vec![0u8; HEADS * row_bytes];
+        for (&row, output) in row_ids.iter().zip(bytes.chunks_exact_mut(row_bytes)) {
+            if let Some(source) = &self.gguf {
+                source.read_into(row * row_bytes as u64, output)?;
+                continue;
+            }
             let shard_index = (row / self.component.rows_per_shard) as usize;
             let local_row = row % self.component.rows_per_shard;
             let offset = local_row
-                .checked_mul(self.component.row_bytes as u64)
+                .checked_mul(row_bytes as u64)
                 .context("PLE row byte offset overflow")?;
             let file = &mut self.shards[shard_index].file;
             file.seek(SeekFrom::Start(offset))?;
-            let begin = head * self.component.row_bytes;
-            file.read_exact(&mut bytes[begin..begin + self.component.row_bytes])?;
+            file.read_exact(output)?;
         }
         Ok(bytes
             .as_chunks::<2>()
@@ -368,6 +415,14 @@ impl PleState {
         );
         Ok(())
     }
+}
+
+/// Host copy of the PLE state a rejected verification row must restore.
+#[cfg(target_os = "macos")]
+pub(crate) struct PleRollback {
+    history: Vec<u8>,
+    context: [u32; 2],
+    rows: usize,
 }
 
 /// Canonical PLE convolution history for device execution. Host conversion is
@@ -467,6 +522,41 @@ impl DevicePleState {
         &self.conv
     }
 
+    /// Copy the history rows verification shifts out past recovery.
+    pub(crate) fn verify_save(&self, rows: usize) -> Result<PleRollback> {
+        let mut history = vec![0u8; rows * EXPANDED * 2];
+        self.conv.read_bytes(0, &mut history)?;
+        Ok(PleRollback {
+            history,
+            context: self.context,
+            rows,
+        })
+    }
+
+    /// Keep the first `kept` verified `tokens`.
+    pub(crate) fn rewind_verified_rows(
+        &mut self,
+        saved: &PleRollback,
+        tokens: &[u32],
+        kept: usize,
+    ) -> Result<()> {
+        let dropped = saved.rows - kept;
+        ensure!(self.offset >= dropped as u64, "PLE cannot undo rows");
+        let row = EXPANDED * 2;
+        let mut history = vec![0u8; HISTORY * row];
+        self.conv.read_bytes(0, &mut history)?;
+        let mut target = saved.history[kept * row..].to_vec();
+        target.extend_from_slice(&history[..(HISTORY - dropped) * row]);
+        self.conv.write_bytes(0, &target)?;
+        let mut context = saved.context;
+        for &token in &tokens[..kept] {
+            context = [context[1], token];
+        }
+        self.context = context;
+        self.offset -= dropped as u64;
+        Ok(())
+    }
+
     pub(crate) fn advance_chunk_in_place(&mut self, tokens: &[u32]) -> Result<()> {
         ensure!(
             tokens.iter().all(|&token| token < VOCAB),
@@ -549,20 +639,6 @@ fn try_extended_history(source: &[u16]) -> Result<Vec<u16>> {
     Ok(history)
 }
 
-fn check_weight(
-    package: &Package,
-    name: &str,
-    format: WeightFormat,
-    shape: &[usize],
-) -> Result<crate::package::DirectWeight> {
-    let weight = package.direct_weight(name)?;
-    ensure!(
-        weight.format == format && weight.shape == shape,
-        "invalid {name} format or shape"
-    );
-    Ok(weight)
-}
-
 fn bf16_words(bytes: &[u8]) -> Vec<u16> {
     bytes
         .as_chunks::<2>()
@@ -591,28 +667,18 @@ fn silu(x: f32) -> f32 {
 
 #[cfg(target_os = "macos")]
 mod gpu {
+    use super::parameters::projection;
     use super::*;
     use crate::device_status::DeviceStatus;
     use crate::kquant::{DenseMatvec, OutputPrecision};
     use crate::metal::{Batch, Binding, Buffer, Metal, Pipeline, Stream};
     use crate::model::{MixerKind, QwenConfig};
+    use crate::package::SmallParameter;
+    use crate::package::gguf::qwen::Semantics;
 
-    const NORM_SOURCE: &str = include_str!("../kernels/metal/hc.metal");
     const PLE_SOURCE: &str = include_str!("../kernels/metal/ple.metal");
     const DEVICE_NORM_SOURCE: &str = include_str!("../kernels/metal/hc_batch.metal");
     const DEVICE_PLE_SOURCE: &str = include_str!("../kernels/metal/ple_batch.metal");
-
-    fn upload_words(metal: &Metal, words: &[u16]) -> Result<Buffer> {
-        let buffer = metal.shared_buffer(words.len() * 2)?;
-        buffer.write_bytes(
-            0,
-            &words
-                .iter()
-                .flat_map(|word| word.to_le_bytes())
-                .collect::<Vec<_>>(),
-        )?;
-        Ok(buffer)
-    }
 
     struct DevicePleScratch {
         embedding: Buffer,
@@ -657,10 +723,10 @@ mod gpu {
         pub rows: PleRows,
         key: DenseMatvec,
         value: DenseMatvec,
-        norm_key: Vec<u16>,
-        norm_query: Vec<u16>,
-        norm_conv: Vec<u16>,
-        conv: Vec<u16>,
+        norm_key: SmallParameter,
+        norm_query: SmallParameter,
+        norm_conv: SmallParameter,
+        conv: SmallParameter,
         norm_kernel: Pipeline,
         gate_dot_kernel: Pipeline,
         device_norm_key: Buffer,
@@ -677,6 +743,16 @@ mod gpu {
         device_conv: Pipeline,
         device_scratch: DevicePleScratch,
         max_positions: usize,
+    }
+
+    pub(crate) struct PleSharedWeights {
+        pub matrices: [crate::kquant::DeviceMatrix; 2],
+        pub norm_key: Buffer,
+        pub norm_query: Buffer,
+        pub norm_conv: Buffer,
+        pub conv: Buffer,
+        pub gamma: bool,
+        pub conv_f32: bool,
     }
 
     pub struct PleStep {
@@ -700,8 +776,16 @@ mod gpu {
     }
 
     impl Qwen4Ple {
-        pub(crate) fn shared_matrices(&self) -> [crate::kquant::DeviceMatrix; 2] {
-            [&self.key, &self.value].map(DenseMatvec::shared_matrix)
+        pub(crate) fn shared_weights(&self) -> PleSharedWeights {
+            PleSharedWeights {
+                matrices: [&self.key, &self.value].map(DenseMatvec::shared_matrix),
+                norm_key: self.device_norm_key.clone(),
+                norm_query: self.device_norm_query.clone(),
+                norm_conv: self.device_norm_conv.clone(),
+                conv: self.device_conv_weight.clone(),
+                gamma: self.norm_key.f32,
+                conv_f32: self.conv.f32,
+            }
         }
 
         fn encode_device_norm(
@@ -840,43 +924,37 @@ mod gpu {
                 "PLE insertion must precede Qwen layer 1 GDN"
             );
             let rows = PleRows::new(package)?;
-            let key = check_weight(
-                package,
-                "layers.1.ple.key_proj",
-                WeightFormat::Q6K,
-                &[EXPANDED, HIDDEN],
+            let key = projection(package, "layers.1.ple.key_proj", &[EXPANDED, HIDDEN])?;
+            let value = projection(package, "layers.1.ple.value_proj", &[HIDDEN, HIDDEN])?;
+            let norm_key = package
+                .direct_weight("layers.1.ple.norm_key")?
+                .small_parameter(&[EXPANDED], Semantics::Gamma)?;
+            let norm_query = package
+                .direct_weight("layers.1.ple.norm_query")?
+                .small_parameter(&[EXPANDED], Semantics::Gamma)?;
+            let norm_conv = package
+                .direct_weight("layers.1.ple.norm_conv")?
+                .small_parameter(&[EXPANDED], Semantics::Gamma)?;
+            let conv = package
+                .direct_weight("layers.1.ple.conv1d")?
+                .small_parameter(&[EXPANDED, 1, CONV_TAPS], Semantics::Plain)?;
+            ensure!(
+                norm_key.f32 == norm_query.f32 && norm_key.f32 == norm_conv.f32,
+                "PLE norm conventions differ"
+            );
+            let upload = |bytes: &[u8]| -> Result<Buffer> {
+                let buffer = metal.shared_buffer(bytes.len())?;
+                buffer.write_bytes(0, bytes)?;
+                Ok(buffer)
+            };
+            let norm_kernel = metal.compile_msl_strict(
+                crate::hc::NORM_SOURCE,
+                if norm_key.f32 {
+                    "hc_norm_gamma"
+                } else {
+                    "hc_norm"
+                },
             )?;
-            let value = check_weight(
-                package,
-                "layers.1.ple.value_proj",
-                WeightFormat::Q6K,
-                &[HIDDEN, HIDDEN],
-            )?;
-            let norm_key = check_weight(
-                package,
-                "layers.1.ple.norm_key",
-                WeightFormat::Bf16,
-                &[EXPANDED],
-            )?;
-            let norm_query = check_weight(
-                package,
-                "layers.1.ple.norm_query",
-                WeightFormat::Bf16,
-                &[EXPANDED],
-            )?;
-            let norm_conv = check_weight(
-                package,
-                "layers.1.ple.norm_conv",
-                WeightFormat::Bf16,
-                &[EXPANDED],
-            )?;
-            let conv = check_weight(
-                package,
-                "layers.1.ple.conv1d",
-                WeightFormat::Bf16,
-                &[EXPANDED, 1, CONV_TAPS],
-            )?;
-            let norm_kernel = metal.compile_msl_strict(NORM_SOURCE, "hc_norm")?;
             ensure!(
                 norm_kernel.max_threads_per_threadgroup() >= 640,
                 "PLE grouped norm requires 640 Metal threads"
@@ -886,7 +964,14 @@ mod gpu {
                 gate_dot_kernel.max_threads_per_threadgroup() >= 640,
                 "PLE gate reduction requires 640 Metal threads"
             );
-            let device_source = format!("{DEVICE_NORM_SOURCE}\n{DEVICE_PLE_SOURCE}");
+            let device_source = parameters::source(
+                &format!(
+                    "{DEVICE_NORM_SOURCE}\n{}\n{DEVICE_PLE_SOURCE}",
+                    crate::hc::NORM_SOURCE
+                ),
+                norm_key.f32,
+                conv.f32,
+            );
             let device_pipeline = |name: &str, threads: usize| -> Result<Pipeline> {
                 let pipeline = metal.compile_msl_strict(&device_source, name)?;
                 ensure!(
@@ -904,23 +989,30 @@ mod gpu {
                 rows,
                 key: DenseMatvec::new(metal, &key)?,
                 value: DenseMatvec::new(metal, &value)?,
-                device_norm_key: upload_words(metal, &bf16_words(&norm_key.bytes))?,
-                device_norm_query: upload_words(metal, &bf16_words(&norm_query.bytes))?,
-                device_norm_conv: upload_words(metal, &bf16_words(&norm_conv.bytes))?,
-                device_conv_weight: upload_words(metal, &bf16_words(&conv.bytes))?,
+                device_norm_key: upload(&norm_key.bytes)?,
+                device_norm_query: upload(&norm_query.bytes)?,
+                device_norm_conv: upload(&norm_conv.bytes)?,
+                device_conv_weight: upload(&conv.bytes)?,
                 device_epsilon,
                 device_flags,
                 device_dummy: metal.shared_buffer(2)?,
-                device_norm: device_pipeline("hc_batch_norm", 640)?,
+                device_norm: device_pipeline(
+                    if norm_key.f32 {
+                        "hc_batch_norm_gamma"
+                    } else {
+                        "hc_batch_norm"
+                    },
+                    640,
+                )?,
                 device_dot: device_pipeline("ple_batch_gate_dot", 640)?,
                 device_gate: device_pipeline("ple_batch_gate_scalar", 64)?,
                 device_flat: device_pipeline("ple_batch_flat", 256)?,
                 device_conv: device_pipeline("ple_decode_conv_residual", 128)?,
                 device_scratch: DevicePleScratch::new(metal)?,
-                norm_key: bf16_words(&norm_key.bytes),
-                norm_query: bf16_words(&norm_query.bytes),
-                norm_conv: bf16_words(&norm_conv.bytes),
-                conv: bf16_words(&conv.bytes),
+                norm_key,
+                norm_query,
+                norm_conv,
+                conv,
                 norm_kernel,
                 gate_dot_kernel,
                 max_positions: config.max_positions,
@@ -959,13 +1051,13 @@ mod gpu {
             Ok(bf16_words(&bytes))
         }
 
-        fn norm(&self, input: &[u16], weight: &[u16]) -> Result<Vec<u16>> {
+        fn norm(&self, input: &[u16], weight: &SmallParameter) -> Result<Vec<u16>> {
             ensure!(
-                input.len() == EXPANDED && weight.len() == EXPANDED,
+                input.len() == EXPANDED && weight.values.len() == EXPANDED,
                 "PLE grouped norm width changed"
             );
             let source = self.metal.shared_buffer(EXPANDED * 2)?;
-            let scales = self.metal.shared_buffer(EXPANDED * 2)?;
+            let scales = self.metal.shared_buffer(weight.bytes.len())?;
             let dummy = self.metal.shared_buffer(HIDDEN * 2)?;
             let injection = self.metal.shared_buffer(BRANCHES * 2)?;
             let output = self.metal.shared_buffer(EXPANDED * 2)?;
@@ -979,13 +1071,7 @@ mod gpu {
                     .flat_map(|v| v.to_le_bytes())
                     .collect::<Vec<_>>(),
             )?;
-            scales.write_bytes(
-                0,
-                &weight
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect::<Vec<_>>(),
-            )?;
+            scales.write_bytes(0, &weight.bytes)?;
             eps.write_bytes(0, &1e-6f32.to_le_bytes())?;
             has_pending.write_bytes(0, &0i32.to_le_bytes())?;
             let bindings = [
@@ -1086,7 +1172,7 @@ mod gpu {
                 let mut sum = 0.0f32;
                 for tap in 0..CONV_TAPS {
                     let index = tap * DILATION * EXPANDED + d;
-                    sum += bf(history[index]) * bf(self.conv[d * CONV_TAPS + tap]);
+                    sum += bf(history[index]) * self.conv.values[d * CONV_TAPS + tap];
                 }
                 conv_stage[d] = round(silu(bf(round(sum))));
                 output[d] = round(bf(flat[d]) + bf(conv_stage[d]));
@@ -1120,6 +1206,8 @@ mod gpu {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use gpu::PleSharedWeights;
 #[cfg(target_os = "macos")]
 pub use gpu::{PleStep, Qwen4Ple};
 

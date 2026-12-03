@@ -17,13 +17,24 @@ are excluded and must be evaluated when they appear in a later request.
 
 Compatibility binds the actual parsed package manifest and tokenizer,
 generation configuration and chat-template assets, supported state version and
-model geometry. Executable contents, device identifiers, paths, OS version,
+model geometry. A numerical producer identifier separates incompatible execution
+paths. Native packages use numerical producer 4, with the BF16 router selection
+boundary. Requests without a compatible checkpoint recompute their state.
+Executable contents, device identifiers, paths, OS version,
 expert capacity and prefill width do not determine compatibility. A checkpoint
 must fit the receiving engine's context limit. Changed residency or chunk width
 may affect subsequent outputs without making the committed state invalid.
 Package payloads must remain immutable; manifest identity is not
 independent verification of weight bytes. This format does not read MoEspresso
 3 checkpoints.
+
+GGUF compatibility also binds a conservative filesystem generation, taken from
+the retained file descriptor: device, inode, length, and modification and
+change times to the nanosecond. A replaced or edited file invalidates its
+checkpoints even when headers and lengths match. So can a copy. Tensor payloads
+are not hashed, which leaves a filesystem rollback or a metadata collision
+undetectable. GGUF sources must stay immutable while loaded, because the
+generation is captured once and never rechecked during inference or restore.
 
 `save` validates independently committed component frontiers and size admission.
 It streams typed tensor spans and a checksum to a temporary

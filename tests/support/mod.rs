@@ -116,13 +116,20 @@ impl Deadline {
 pub fn package_path() -> Result<PathBuf> {
     let path = std::env::var_os("MOESPRESSO_TEST_PACKAGE")
         .context("MOESPRESSO_TEST_PACKAGE is required for this ignored acceptance test")?;
-    let path = fs::canonicalize(PathBuf::from(path)).context("resolve MOESPRESSO_TEST_PACKAGE")?;
+    checked_package_path(Path::new(&path))
+}
+
+fn checked_package_path(path: &Path) -> Result<PathBuf> {
+    let selected = std::path::absolute(path).context("resolve MOESPRESSO_TEST_PACKAGE")?;
+    let path = fs::canonicalize(&selected).context("resolve MOESPRESSO_TEST_PACKAGE")?;
     ensure!(
-        path.is_dir(),
-        "MOESPRESSO_TEST_PACKAGE is not a directory: {}",
+        path.is_dir() || path.is_file(),
+        "MOESPRESSO_TEST_PACKAGE is not a file or directory: {}",
         path.display()
     );
-    Ok(path)
+    // Split GGUF discovery needs the selected shard basename and its siblings,
+    // including when snapshot entries point to differently named cache blobs.
+    Ok(if path.is_dir() { path } else { selected })
 }
 
 pub fn binary_path() -> Result<PathBuf> {
@@ -476,4 +483,39 @@ pub fn connect_loopback(address: &str, timeout: Duration) -> Result<TcpStream> {
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     Ok(stream)
+}
+
+#[cfg(test)]
+mod package_path_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_package_directories_and_regular_model_files() -> Result<()> {
+        let mut scratch = Scratch::new("package-paths")?;
+        let directory = scratch.subdir("native package")?;
+        let file = scratch.path().join("model file.gguf");
+        fs::write(&file, b"GGUF path fixture")?;
+        assert_eq!(checked_package_path(&directory)?, directory);
+        assert_eq!(checked_package_path(&file)?, file);
+        assert!(checked_package_path(&scratch.path().join("missing.gguf")).is_err());
+        scratch.cleanup_all()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_split_model_symlinks_and_rejects_nonregular_inputs() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let mut scratch = Scratch::new("package-links")?;
+        let file = scratch.path().join("blob-without-shard-name");
+        let link = scratch.path().join("model-00001-of-00002.gguf");
+        fs::write(&file, b"GGUF path fixture")?;
+        symlink(&file, &link)?;
+        assert_eq!(checked_package_path(&link)?, link);
+        let directory = scratch.subdir("native")?;
+        let alias = scratch.path().join("native-alias");
+        symlink(&directory, &alias)?;
+        assert_eq!(checked_package_path(&alias)?, directory);
+        assert!(checked_package_path(Path::new("/dev/null")).is_err());
+        scratch.cleanup_all()
+    }
 }

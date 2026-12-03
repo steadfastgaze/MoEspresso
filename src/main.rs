@@ -16,8 +16,9 @@ mod cli {
     use moespresso::engine::{DiskCacheMode, Engine};
     use moespresso::generation::{GenerationOptions, generate};
     use moespresso::host_memory::{HostMemoryObservation, observe_host_memory};
-    use moespresso::memory::ExpertCapacityControlBudget;
-    use moespresso::memory::PackageFootprint;
+    use moespresso::memory::{
+        ADAPTIVE_FLOOR_SLOTS, ExpertCapacityControlBudget, PackageFootprint, Speculation,
+    };
     use moespresso::metal::Metal;
     use moespresso::model::QwenConfig;
     use moespresso::package::Package;
@@ -34,12 +35,19 @@ mod cli {
     // allowances are policy choices, not guarantees against later pressure.
     const AUTO_LIVE_RESERVE_BYTES: u64 = 3 * GIB_BYTES;
     const AUTO_METAL_RESERVE_BYTES: u64 = GIB_BYTES;
+    // Limiting source reported when free memory sets the startup budget.
+    const FREE_MEMORY_SOURCE: &str = "free-plus-inactive-minus-3-GiB";
     // Absolute allowance for process, driver, allocator and serving ownership
     // outside the labelled package, state and requested workspace components.
     const PROCESS_OVERHEAD_ALLOWANCE_BYTES: u64 = 2 * GIB_BYTES;
 
     #[derive(Debug, PartialEq)]
     struct ServeArgs {
+        /// `None` leaves drafting to automatic admission, which needs a prediction
+        /// block and a pool at the adaptive floor after the draft reserve. A fixed
+        /// capacity drafts whenever the block exists.
+        mtp: Option<bool>,
+        mtp_exact_sampling: bool,
         package: String,
         port: u16,
         expert_capacity: Option<usize>,
@@ -60,6 +68,7 @@ mod cli {
         prefill_capacity: usize,
         control_budget: Option<ExpertCapacityControlBudget>,
         adaptive_memory: bool,
+        speculate: bool,
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,7 +99,7 @@ mod cli {
             AdaptiveMode::FullResident
         } else if !requested {
             AdaptiveMode::Disabled
-        } else if slots < 64 {
+        } else if slots < ADAPTIVE_FLOOR_SLOTS {
             AdaptiveMode::BelowFloor
         } else {
             AdaptiveMode::Enabled
@@ -99,6 +108,9 @@ mod cli {
 
     #[derive(Debug, PartialEq)]
     struct GenerateArgs {
+        /// `None` leaves drafting to automatic admission, as in `ServeArgs`.
+        mtp: Option<bool>,
+        mtp_exact_sampling: bool,
         package: String,
         prompt: String,
         thinking: bool,
@@ -119,6 +131,7 @@ mod cli {
     #[derive(Debug, PartialEq)]
     enum Command {
         Help(&'static str),
+        Version,
         Generate(GenerateArgs),
         Serve(ServeArgs),
         Speed(speed::SpeedOptions),
@@ -245,7 +258,7 @@ mod cli {
                 )?,
             ),
             (
-                "free-plus-inactive-minus-3-GiB",
+                FREE_MEMORY_SOURCE,
                 leave(
                     observed.free_inactive_bytes,
                     AUTO_LIVE_RESERVE_BYTES,
@@ -332,6 +345,7 @@ mod cli {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_capacity(
         package: &Package,
         max_context: usize,
@@ -340,6 +354,7 @@ mod cli {
         prompt_cache_bytes: u64,
         disk_snapshot_overlap_bytes: u64,
         adaptive_memory: bool,
+        mtp: Option<bool>,
     ) -> Result<ResolvedCapacity> {
         if let Some(capacity) = explicit_capacity {
             ensure!(
@@ -373,6 +388,7 @@ mod cli {
                 prefill_capacity: rows,
                 control_budget: None,
                 adaptive_memory: false,
+                speculate: mtp.unwrap_or_else(|| package.has_prediction_block()),
             });
         }
         let footprint = PackageFootprint::from_package(package)?;
@@ -385,14 +401,25 @@ mod cli {
             None => automatic_host_budget(observed, metal_recommended)?,
         };
         let user_limit_bytes = max_memory_bytes.unwrap_or(budget.process_budget_bytes);
-        let (estimate, plan) = footprint.plan_ordinary_capacity_with_cache_budgets(
+        let (estimate, plan, speculation) = footprint.plan_ordinary_capacity_with_speculation(
             max_context,
             budget.process_budget_bytes,
             user_limit_bytes,
             PROCESS_OVERHEAD_ALLOWANCE_BYTES,
             prompt_cache_bytes,
             disk_snapshot_overlap_bytes,
+            mtp,
         )?;
+        if let Speculation::BelowFloor {
+            reserve_bytes,
+            slots,
+        } = speculation
+        {
+            eprintln!(
+                "speculative decoding: mtp=false reason=draft-reserve-below-64-slot-adaptive-floor reserve={reserve_bytes}B slots_with_reserve={}",
+                slots.map_or_else(|| "none".to_owned(), |slots| slots.to_string()),
+            );
+        }
         let (estimate, plan, prefill_capacity) =
             footprint.upgrade_prefill_capacity(max_context, estimate, plan)?;
         let adaptive_mode = adaptive_mode(plan.slots, adaptive_memory);
@@ -409,7 +436,10 @@ mod cli {
                     &estimate,
                     max_context,
                     prefill_capacity,
-                    operating.process_budget_bytes,
+                    operating
+                        .process_budget_bytes
+                        .checked_sub(speculation.reserve_bytes())
+                        .context("memory budget cannot hold the speculative draft block")?,
                 )?;
             eprintln!(
                 "adaptive operating admission: initial_slots={} maximum_slots={} startup_budget={}B operating_budget={}B serving_peak={}B limiting_source={}",
@@ -473,11 +503,25 @@ mod cli {
             adaptive_mode.enabled(),
             adaptive_mode.reason()
         );
+        if adaptive_mode == AdaptiveMode::BelowFloor {
+            eprintln!(
+                "warning: {} expert slots admitted with {:.1} GiB of free memory (limiting_source={}), below the 64-slot adaptive floor; capacity will not grow{}",
+                plan.slots,
+                observed.free_inactive_bytes as f64 / GIB_BYTES as f64,
+                budget.limiting_source,
+                if budget.limiting_source == FREE_MEMORY_SOURCE {
+                    " until the server is restarted with more free memory"
+                } else {
+                    ""
+                },
+            );
+        }
         Ok(ResolvedCapacity {
             expert_capacity: plan.slots,
             prefill_capacity,
             control_budget,
             adaptive_memory: adaptive_mode.enabled(),
+            speculate: speculation.enabled(),
         })
     }
 
@@ -485,6 +529,7 @@ mod cli {
         let mut args = args.into_iter();
         match args.next().as_deref() {
             Some("--help" | "-h") => return Ok(Command::Help(help::OVERVIEW)),
+            Some("--version" | "-V") => return Ok(Command::Version),
             Some("serve") => return parse_serve_args(args),
             Some("speed") => {
                 let options: Vec<_> = args.collect();
@@ -509,6 +554,8 @@ mod cli {
         let mut max_memory_bytes = None;
         let mut max_context = 4096;
         let mut cache_routing = RoutingMode::CachePrior;
+        let mut mtp = None;
+        let mut mtp_exact_sampling = false;
         let mut temperature = None;
         let mut top_p = None;
         let mut top_k = None;
@@ -555,6 +602,11 @@ mod cli {
                     max_context =
                         positive(args.next().context("--max-context requires a value")?, &arg)?;
                 }
+                "--mtp" | "--no-mtp" => {
+                    ensure!(mtp.is_none(), "use --mtp or --no-mtp once");
+                    mtp = Some(arg == "--mtp");
+                }
+                "--mtp-exact-sampling" => mtp_exact_sampling = true,
                 "--cache-routing" => {
                     cache_routing = match args.next().as_deref() {
                         Some("off") => RoutingMode::Unbiased,
@@ -642,6 +694,8 @@ mod cli {
             max_memory_bytes,
             max_context,
             cache_routing,
+            mtp,
+            mtp_exact_sampling,
             temperature,
             top_p,
             top_k,
@@ -661,6 +715,8 @@ mod cli {
         let mut max_context = None;
         let mut thinking = None;
         let mut cache_routing = RoutingMode::CachePrior;
+        let mut mtp = None;
+        let mut mtp_exact_sampling = false;
         let mut no_adaptive_memory = false;
         let mut no_disk_cache = false;
         let mut disk_cache_dir = None;
@@ -760,6 +816,11 @@ mod cli {
                         },
                     );
                 }
+                "--mtp" | "--no-mtp" => {
+                    ensure!(mtp.is_none(), "use --mtp or --no-mtp once");
+                    mtp = Some(arg == "--mtp");
+                }
+                "--mtp-exact-sampling" => mtp_exact_sampling = true,
                 "--cache-routing" => {
                     cache_routing = match args.next().as_deref() {
                         Some("off") => RoutingMode::Unbiased,
@@ -795,6 +856,8 @@ mod cli {
             max_context,
             thinking: thinking.unwrap_or(true),
             cache_routing,
+            mtp,
+            mtp_exact_sampling,
             adaptive_memory: !no_adaptive_memory && expert_capacity.is_none(),
             no_disk_cache,
             disk_cache_dir,
@@ -807,6 +870,10 @@ mod cli {
         match parse_args(std::env::args().skip(1))? {
             Command::Help(text) => {
                 println!("{text}");
+                Ok(())
+            }
+            Command::Version => {
+                println!(concat!("moespresso ", env!("CARGO_PKG_VERSION")));
                 Ok(())
             }
             Command::Generate(args) => run_generate(args),
@@ -846,6 +913,7 @@ mod cli {
             retained,
             disk_overlap,
             args.adaptive_memory,
+            args.mtp,
         )?;
         let expert_capacity = resolved_capacity.expert_capacity;
         let prefill_capacity = resolved_capacity.prefill_capacity;
@@ -869,6 +937,8 @@ mod cli {
                 max_context,
                 thinking: args.thinking,
                 decode_mode: args.cache_routing,
+                speculate: resolved_capacity.speculate,
+                exact_speculation: args.mtp_exact_sampling,
                 expert_capacity_control: control_budget,
                 adaptive_memory: resolved_capacity.adaptive_memory,
                 cache: (retained > 0 || disk.is_some()).then_some(ServeCacheOptions {
@@ -891,7 +961,9 @@ mod cli {
             0,
             0,
             false,
+            args.mtp,
         )?;
+        let speculate = resolved_capacity.speculate;
         let expert_capacity = resolved_capacity.expert_capacity;
         let prefill_capacity = resolved_capacity.prefill_capacity;
         let mut sampling = SamplingOptions::from_package(&package)?;
@@ -938,12 +1010,13 @@ mod cli {
             args.max_context
         );
         eprintln!(
-            "loading {}: prompt={} tokens, expert_capacity={}, max_context={}, decode_routing={:?}, sampling={}, temperature={}, top_p={}, top_k={}, min_p={}, presence_penalty={}, presence_context_size={}, seed={}",
+            "☕ loading {}: prompt={} tokens, expert_capacity={}, max_context={}, decode_routing={:?}, mtp={}, sampling={}, temperature={}, top_p={}, top_k={}, min_p={}, presence_penalty={}, presence_context_size={}, seed={}",
             package.artifact_id,
             prompt.tokens.len(),
             expert_capacity,
             args.max_context,
             args.cache_routing,
+            speculate,
             if sampling.temperature == 0.0 {
                 "greedy"
             } else {
@@ -963,6 +1036,9 @@ mod cli {
             args.max_context,
             prefill_capacity,
         )?;
+        if speculate {
+            engine.enable_speculation(&package)?;
+        }
         let stdout = io::stdout();
         let mut output = stdout.lock();
         let stats = generate(
@@ -975,6 +1051,8 @@ mod cli {
                 decode_mode: args.cache_routing,
                 sampling,
                 seed,
+                speculate,
+                exact_speculation: args.mtp_exact_sampling,
             },
             |text| {
                 output.write_all(text.as_bytes())?;
@@ -991,6 +1069,18 @@ mod cli {
             stats.frontier,
             stats.changed_routes,
         );
+        if speculate {
+            let (cycles, accepted) = stats.speculation;
+            let (first, total) = (
+                stats.first_token_seconds.unwrap_or(0.0),
+                stats.generation_seconds.unwrap_or(0.0),
+            );
+            eprintln!(
+                "mtp cycles={cycles} accepted={accepted} ({:.1}%) decode={:.2} t/s",
+                accepted as f64 * 100.0 / cycles.max(1) as f64,
+                stats.generated_tokens.saturating_sub(1) as f64 / (total - first).max(1e-9),
+            );
+        }
         Ok(())
     }
 
@@ -1453,6 +1543,34 @@ mod cli {
                     adaptive_mode(slots, true).reason(),
                     "below-64-slot-adaptive-floor"
                 );
+            }
+        }
+
+        #[test]
+        fn speculation_is_left_to_admission_unless_one_mtp_flag_decides_it() {
+            let parse = |extra: &[&str]| {
+                let serve = ["serve", "model"]
+                    .iter()
+                    .chain(extra)
+                    .map(|s| s.to_string());
+                let generate = ["generate", "model", "--prompt", "x"]
+                    .iter()
+                    .chain(extra)
+                    .map(|s| s.to_string());
+                match (parse_args(serve), parse_args(generate)) {
+                    (Ok(Command::Serve(serve)), Ok(Command::Generate(generate))) => {
+                        assert_eq!(serve.mtp, generate.mtp);
+                        Ok(serve.mtp)
+                    }
+                    (Err(serve), Err(_)) => Err(serve),
+                    other => panic!("serve and generate disagree: {other:?}"),
+                }
+            };
+            assert_eq!(parse(&[]).unwrap(), None);
+            assert_eq!(parse(&["--mtp"]).unwrap(), Some(true));
+            assert_eq!(parse(&["--no-mtp"]).unwrap(), Some(false));
+            for twice in [["--mtp", "--no-mtp"], ["--no-mtp", "--no-mtp"]] {
+                assert!(parse(&twice).is_err());
             }
         }
 

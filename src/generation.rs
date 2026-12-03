@@ -74,6 +74,8 @@ pub struct GenerationStats {
     pub ready_to_first_token_seconds: Option<f64>,
     /// Completed cache work for this request, never inferred from response text.
     pub prompt_cache: PromptCacheStats,
+    /// Speculative verify cycles and accepted drafts.
+    pub speculation: (u64, u64),
 }
 
 struct GenerationTimer {
@@ -115,6 +117,10 @@ pub struct GenerationOptions {
     pub decode_mode: RoutingMode,
     pub sampling: SamplingOptions,
     pub seed: u64,
+    /// Decode through the loaded draft block.
+    pub speculate: bool,
+    /// Keep the sampling distribution under speculation, at lower acceptance.
+    pub exact_speculation: bool,
 }
 
 #[cfg(test)]
@@ -129,6 +135,8 @@ enum GenerationAction<'a> {
         mode: RoutingMode,
         sample: bool,
         history: &'a [u32],
+        /// Decode speculatively, committing at most this many tokens.
+        speculate: Option<usize>,
     },
     SampleCurrent {
         history: &'a [u32],
@@ -140,6 +148,7 @@ enum GenerationActionResult {
         frontier: usize,
         changed_routes: u32,
         selected_id: Option<u32>,
+        accepted: [Option<u32>; 2],
     },
     Sampled(u32),
     Cancelled,
@@ -327,8 +336,7 @@ fn run_loop(
     prefill_width: usize,
     initial_frontier: usize,
     mut action: impl for<'a> FnMut(GenerationAction<'a>) -> Result<GenerationActionResult>,
-    #[cfg(not(test))] mut on_sample: impl FnMut(),
-    #[cfg(test)] mut on_sample: impl FnMut() -> Result<()>,
+    mut on_sample: impl FnMut() -> Result<()>,
     mut emit: impl FnMut(u32) -> Result<()>,
     mut cancelled: impl FnMut() -> bool,
 ) -> Result<GenerationStats> {
@@ -359,6 +367,7 @@ fn run_loop(
         generation_seconds: None,
         ready_to_first_token_seconds: None,
         prompt_cache: PromptCacheStats::default(),
+        speculation: (0, 0),
     };
     let mut history = prompt.to_vec();
     let mut selected = None;
@@ -373,6 +382,7 @@ fn run_loop(
             mode: RoutingMode::Unbiased,
             sample,
             history: &history,
+            speculate: None,
         })?;
         if matches!(result, GenerationActionResult::Cancelled) {
             *stats.prefill_seconds.as_mut().unwrap() += prefill_started.elapsed().as_secs_f64();
@@ -382,6 +392,7 @@ fn run_loop(
             frontier,
             changed_routes,
             selected_id,
+            ..
         } = result
         else {
             anyhow::bail!("generation consume action returned a sample-only result");
@@ -412,9 +423,6 @@ fn run_loop(
                 }
             }
         };
-        #[cfg(not(test))]
-        on_sample();
-        #[cfg(test)]
         on_sample()?;
         if stop_ids.contains(&token) {
             stats.finish = FinishReason::StopToken(token);
@@ -442,6 +450,11 @@ fn run_loop(
                 mode: options.decode_mode,
                 sample: true,
                 history: &history,
+                // The token after the committed rows must still be emittable.
+                speculate: options.speculate.then_some(
+                    (options.max_tokens - stats.generated_tokens)
+                        .min(options.max_context - stats.frontier),
+                ),
             })?
         };
         if matches!(result, GenerationActionResult::Cancelled) {
@@ -451,11 +464,19 @@ fn run_loop(
             frontier,
             changed_routes,
             selected_id,
+            accepted,
         } = result
         else {
             anyhow::bail!("generation decode action returned a sample-only result");
         };
         stats.frontier += 1;
+        for token in accepted.into_iter().flatten() {
+            on_sample()?;
+            emit(token)?;
+            stats.generated_tokens += 1;
+            history.push(token);
+            stats.frontier += 1;
+        }
         ensure!(
             frontier == stats.frontier && selected_id.is_some(),
             "engine frontier differs from generation frontier"
@@ -501,6 +522,7 @@ fn token_loop(
                 mode,
                 sample: draw,
                 history,
+                speculate: _,
             } => {
                 let output = step(tokens, mode)?;
                 logits = output.logits_bf16;
@@ -513,6 +535,7 @@ fn token_loop(
                     frontier: output.frontier,
                     changed_routes: output.changed_routes,
                     selected_id,
+                    accepted: [None; 2],
                 })
             }
             GenerationAction::SampleCurrent { history } => {
@@ -739,6 +762,7 @@ fn generate_inner_with_phases(
             generation_seconds: None,
             ready_to_first_token_seconds: None,
             prompt_cache: PromptCacheStats::default(),
+            speculation: (0, 0),
         });
     }
     let ready_at = Instant::now();
@@ -831,6 +855,7 @@ fn generate_inner_with_phases(
             generation_seconds: None,
             ready_to_first_token_seconds: None,
             prompt_cache: cache_stats,
+            speculation: (0, 0),
         });
     }
     if cache_stats.event == "disk_hit"
@@ -860,6 +885,9 @@ fn generate_inner_with_phases(
             (engine.start_session()?, 0)
         }
     };
+    if options.speculate {
+        engine.start_draft(&mut session)?;
+    }
     let mut decoder = tokenizer.stream_decoder();
     let mut on_text = on_text;
     let mut emitted_ids = Vec::new();
@@ -894,7 +922,29 @@ fn generate_inner_with_phases(
                 mode,
                 sample,
                 history,
+                speculate,
             } => {
+                if let Some(room) = speculate {
+                    let step = engine.speculate_for_generation(
+                        tokens[0],
+                        mode,
+                        &mut session,
+                        history,
+                        &mut sampler,
+                        room,
+                        tokenizer.stop_ids(),
+                        options.exact_speculation,
+                    )?;
+                    if boundary(engine)? {
+                        cache_stats.capacity_changed = true;
+                    }
+                    return Ok(GenerationActionResult::Consumed {
+                        frontier: step.frontier,
+                        changed_routes: 0,
+                        selected_id: Some(step.selected),
+                        accepted: step.accepted,
+                    });
+                }
                 let mut poll_cancelled = || (cancelled.borrow_mut())();
                 let mut control = crate::engine::GenerationControl {
                     cancelled: &mut poll_cancelled,
@@ -959,6 +1009,7 @@ fn generate_inner_with_phases(
                     frontier: output.frontier,
                     changed_routes: output.changed_routes,
                     selected_id: output.selected_id,
+                    accepted: [None; 2],
                 })
             }
             GenerationAction::SampleCurrent { history } => {
@@ -975,12 +1026,10 @@ fn generate_inner_with_phases(
         || {
             timing.sampled(Instant::now);
             #[cfg(test)]
-            {
-                if let Some(observer) = sample_observer.as_mut() {
-                    observer()?;
-                }
-                Ok(())
+            if let Some(observer) = sample_observer.as_mut() {
+                observer()?;
             }
+            Ok(())
         },
         |token| {
             emitted_ids.push(token);
@@ -1030,6 +1079,7 @@ fn generate_inner_with_phases(
             eprintln!("prompt cache event=cache_error tier=disk action=write: {error:#}");
         }
     }
+    stats.speculation = crate::engine::Engine::speculation_counts(&session);
     // Completed step/sample calls have already waited for their GPU work.
     // Cache publication after the last model operation does not belong to
     // decode throughput. Disk maintenance has separate reported timing.
@@ -1093,6 +1143,89 @@ mod tests {
         Ok(())
     }
 
+    fn controlled_growth_limits(
+        footprint: &crate::memory::PackageFootprint,
+        gguf: bool,
+    ) -> Result<(u64, u64)> {
+        if !gguf {
+            return Ok((21_230_125_056, 25_726_861_312));
+        }
+        let (_, full) = footprint.plan_ordinary_capacity_with_cache_budgets(
+            131072,
+            u64::MAX,
+            u64::MAX,
+            2 << 30,
+            1 << 30,
+            1 << 29,
+        )?;
+        let (bounded, _) = footprint.plan_ordinary_capacity_with_cache_budgets(
+            131072,
+            u64::MAX,
+            full.accounted_peak_bytes - 1,
+            2 << 30,
+            1 << 30,
+            1 << 29,
+        )?;
+        let fixed_peak =
+            bounded.accounted_component_sum_bytes - bounded.expert_stream_payload_at_ceiling_bytes;
+        let fixed_serving =
+            bounded.serving_phase_peak_bytes - bounded.expert_stream_payload_at_ceiling_bytes;
+        let slot = footprint.packed_expert_bytes_per_uniform_slot;
+        let replacement = footprint.expert_storage_metadata_bytes(145)?
+            - footprint.expert_layers.len() as u64 * 4;
+        // The 145 -> 160 -> 176 -> 192 -> 204 ladder prices original GGUF rows
+        // and their replacement address table.
+        Ok((
+            fixed_peak + 145 * slot,
+            fixed_serving + 204 * slot + replacement,
+        ))
+    }
+
+    #[test]
+    #[ignore = "requires MOESPRESSO_TEST_PACKAGE; checks adaptive budgets without Metal"]
+    fn selected_gguf_controlled_growth_budget_preserves_capacity_ladder() -> Result<()> {
+        let package = crate::package::Package::open(std::env::var("MOESPRESSO_TEST_PACKAGE")?)?;
+        let footprint = crate::memory::PackageFootprint::from_package(&package)?;
+        ensure!(package.gguf_model().is_some());
+        let (initial, operating) = controlled_growth_limits(&footprint, true)?;
+        let (selected, plan) = footprint.plan_ordinary_capacity_with_cache_budgets(
+            131072,
+            u64::MAX,
+            initial,
+            2 << 30,
+            1 << 30,
+            1 << 29,
+        )?;
+        assert_eq!(plan.slots, 145);
+        assert_eq!(plan.remaining_budget_bytes, 0);
+        let (_, short) = footprint.plan_ordinary_capacity_with_cache_budgets(
+            131072,
+            u64::MAX,
+            initial - 1,
+            2 << 30,
+            1 << 30,
+            1 << 29,
+        )?;
+        assert_eq!(short.slots, 144);
+        let admission = crate::memory::ExpertCapacityControlBudget::from_admission(
+            &footprint, &selected, &plan,
+        )?;
+        let budget =
+            admission.with_operating_budget(&footprint, &selected, 131072, 512, operating)?;
+        assert_eq!(budget.maximum_capacity(), 204);
+        assert_eq!(
+            admission
+                .with_operating_budget(&footprint, &selected, 131072, 512, operating - 1)?
+                .maximum_capacity(),
+            203
+        );
+        budget.validate_serving(&footprint, 131072, 512, 1 << 30, 1 << 29)?;
+        println!(
+            "GGUF controlled growth: initial_slots=145 maximum_slots=204 startup_budget={initial} operating_budget={operating} context=131072 prefill=512"
+        );
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires MOESPRESSO_TEST_PACKAGE and exclusive GPU ownership"]
     fn controlled_growth_exceeds_startup_and_preserves_prefill_and_decode_logits() -> Result<()> {
@@ -1103,11 +1236,13 @@ mod tests {
         let package = crate::package::Package::open(std::env::var("MOESPRESSO_TEST_PACKAGE")?)?;
         let footprint = PackageFootprint::from_package(&package)?;
         let per_slot = footprint.packed_expert_bytes_per_uniform_slot;
+        let (startup_limit, operating_limit) =
+            controlled_growth_limits(&footprint, package.gguf_model().is_some())?;
         // Exercise bounded growth without reducing context or cache allowances.
         let (selected, plan) = footprint.plan_ordinary_capacity_with_cache_budgets(
             131072,
             u64::MAX,
-            21_230_125_056,
+            startup_limit,
             2 << 30,
             1 << 30,
             1 << 29,
@@ -1137,7 +1272,7 @@ mod tests {
         assert_eq!(next_slot_plan.slots, plan.slots + 1);
         assert_eq!(next_slot_plan.accounted_peak_bytes, next_slot_peak);
         let budget =
-            startup.with_operating_budget(&footprint, &selected, 131072, 512, 25_726_861_312)?;
+            startup.with_operating_budget(&footprint, &selected, 131072, 512, operating_limit)?;
         assert_eq!(budget.maximum_capacity(), 204);
         budget.validate_serving(&footprint, 131072, 512, 1 << 30, 1 << 29)?;
         let mut controller = Controller::new(budget)?;
@@ -1860,6 +1995,7 @@ mod tests {
                         frontier: 2,
                         changed_routes: 0,
                         selected_id: Some(4),
+                        accepted: [None; 2],
                     })
                 }
                 GenerationAction::SampleCurrent { .. } => {
@@ -1904,6 +2040,7 @@ mod tests {
                         frontier: count,
                         changed_routes: 0,
                         selected_id: Some(if count == 1 { 4 } else { 5 }),
+                        accepted: [None; 2],
                     })
                 }
                 GenerationAction::SampleCurrent { .. } => panic!("decode already selected an ID"),
@@ -2182,6 +2319,8 @@ mod tests {
                 ..SamplingOptions::default()
             },
             seed: 0,
+            speculate: false,
+            exact_speculation: false,
         }
     }
 

@@ -41,6 +41,10 @@ eligible decode token:
    to BF16.
 5. Load any missing selected experts and execute them normally.
 
+Native and supported GGUF routers round projected logits to BF16 before
+selection. The selector computes probabilities in FP32 and stores the selected
+contribution weights in BF16.
+
 The factor of two and two protected routes form the fixed 2/2 policy. A
 protected route is a place in the current token's selection. Ten experts still
 execute, and protected routes cannot be displaced by another expert's
@@ -61,7 +65,12 @@ unbiased.
 The selector uses immutable published residency hints. The demand loader
 resolves every selected expert and waits for the correct bytes before
 execution. A stale hint can cause a miss, but cannot substitute an unrelated
-expert's weights.
+expert's weights. Bounded engines read a lone missing row as byte ranges on the
+owner thread and four reader threads, and several missing rows of one layer
+as whole rows in parallel. From SSD on an M3 Max, one read reaches about
+2.3 GB/s and four concurrent ranges about 3.7 GB/s. Split reads therefore make
+cold-cache Cache-Prior decode of the 2.6 MiB Q4 rows 1 to 5% faster at 64 and
+128 slots.
 
 Changing the selected set can change logits and answers even though the
 selected experts keep their original contribution scores.

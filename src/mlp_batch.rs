@@ -15,7 +15,8 @@ const LOGITS_READBACK_BYTES: usize = 16 * 1024;
 fn validate_rows(rows: usize) -> Result<()> {
     ensure!(
         (2..=crate::prefill_capacity::MAX_ROWS).contains(&rows),
-        "MLP batch requires 2 through 4096 rows"
+        "MLP batch requires 2 through {} rows",
+        crate::prefill_capacity::MAX_ROWS
     );
     Ok(())
 }
@@ -237,7 +238,10 @@ fn partition_packed_group(
 
 #[cfg(target_os = "macos")]
 mod gpu {
+    mod full_schedule;
+    mod gguf;
     use super::*;
+    use crate::decode_handoff::DecodeHandoff;
     use crate::dense_batch::{DenseBatch, DenseBatchScratch};
     use crate::device_status::DeviceStatus;
     use crate::experts::{
@@ -249,7 +253,8 @@ mod gpu {
     use crate::package::{ExpertLayer, Package, Projection, WeightFormat};
     use crate::routing::{CachePriorRouter, RoutingBuffers, RoutingGeometry, RoutingMode};
     use anyhow::Context;
-    use std::cell::OnceCell;
+    use full_schedule::{FullSchedule, ScheduleBuffers};
+    use std::cell::{Cell, OnceCell};
     use std::collections::BTreeMap;
 
     fn upload(metal: &Metal, bytes: &[u8]) -> Result<Buffer> {
@@ -413,32 +418,63 @@ mod gpu {
         x_half: Buffer,
         packed_activation: Buffer,
         packed_down: Buffer,
+        gguf_up: Option<Buffer>,
         order: Buffer,
         schedule: Buffer,
         total: Buffer,
         route_order: Buffer,
+        // Initialized once; unbiased selectors never consult these values.
+        unbiased_hints: Buffer,
+        // Identity orders for two- and three-row verification, outside
+        // workspace accounting.
+        pair_order: [OnceCell<Buffer>; 2],
+        // Verification follows decode routing; prefill stays unbiased.
+        verifier_routing: Cell<RoutingMode>,
+        // Pipeline-only cache; metadata precedes activation in the same storage.
+        full_schedule: OnceCell<FullSchedule>,
     }
 
     impl MlpBatchScratch {
         pub fn new(metal: &Metal, capacity: usize) -> Result<Self> {
+            Self::build(metal, capacity, false)
+        }
+
+        pub(crate) fn new_gguf(metal: &Metal, capacity: usize) -> Result<Self> {
+            Self::build(metal, capacity, true)
+        }
+
+        fn build(metal: &Metal, capacity: usize, gguf: bool) -> Result<Self> {
             validate_rows(capacity)?;
             let pairs = capacity * ROUTES;
             let max_tiles = EXPERTS + pairs.div_ceil(8);
+            let width = if gguf { 4 } else { 2 };
             Ok(Self {
                 capacity,
                 base: Scratch::new(metal, capacity)?,
                 x_half: metal.shared_buffer(capacity * HIDDEN * 2)?,
-                packed_activation: metal.shared_buffer(pairs * SHARED * 2)?,
-                packed_down: metal.shared_buffer(pairs * HIDDEN * 2)?,
+                packed_activation: metal.shared_buffer(pairs * SHARED * width)?,
+                packed_down: metal.shared_buffer(pairs * HIDDEN * width)?,
+                gguf_up: gguf
+                    .then(|| metal.shared_buffer(pairs * SHARED * 4))
+                    .transpose()?,
                 order: metal.shared_buffer(pairs * 4)?,
                 schedule: metal.shared_buffer(max_tiles * 3 * 4)?,
                 total: metal.shared_buffer(4)?,
                 route_order: metal.shared_buffer(pairs * 4)?,
+                unbiased_hints: upload(metal, &(EXPERTS as u32).to_le_bytes().repeat(EXPERTS))?,
+                pair_order: [OnceCell::new(), OnceCell::new()],
+                verifier_routing: Cell::new(RoutingMode::Unbiased),
+                full_schedule: OnceCell::new(),
             })
+        }
+
+        pub(crate) fn set_verifier_routing(&self, mode: RoutingMode) {
+            self.verifier_routing.set(mode);
         }
 
         pub fn byte_len(&self) -> usize {
             self.base.byte_len()
+                + self.gguf_up.as_ref().map_or(0, Buffer::byte_len)
                 + [
                     &self.x_half,
                     &self.packed_activation,
@@ -447,6 +483,7 @@ mod gpu {
                     &self.schedule,
                     &self.total,
                     &self.route_order,
+                    &self.unbiased_hints,
                 ]
                 .iter()
                 .map(|buffer| buffer.byte_len())
@@ -476,6 +513,7 @@ mod gpu {
         scatter_half: Pipeline,
         full: [OnceCell<FullResidentPipelines>; 3],
         addressed_full: [OnceCell<FullResidentPipelines>; 3],
+        gguf: OnceCell<gguf::Pipelines>,
     }
 
     struct FullResidentPipelines {
@@ -538,12 +576,17 @@ mod gpu {
             let prefix = format!("layers.{layer}.mlp");
             let matrix = |slot: usize, leaf, format, shape: [usize; 2]| -> Result<DenseBatch> {
                 if let Some(ref matrices) = shared {
-                    matrices[slot].check(format, shape)?;
+                    let actual = matrices[slot].geometry().format();
+                    ensure!(
+                        actual.is_dense_storage(format),
+                        "MLP shared matrix storage differs"
+                    );
+                    matrices[slot].check(actual, shape)?;
                     return DenseBatch::from_matrix(matrices[slot].clone());
                 }
                 let weight = package.direct_weight(&format!("{prefix}.{leaf}"))?;
                 ensure!(
-                    weight.format == format && weight.shape == shape,
+                    weight.format.is_dense_storage(format) && weight.shape == shape,
                     "MLP batch {leaf}: format/geometry differs"
                 );
                 DenseBatch::new(metal, &weight)
@@ -598,6 +641,7 @@ mod gpu {
                 scatter_half: pipeline("mlp_batch_scatter_half")?,
                 full: std::array::from_fn(|_| OnceCell::new()),
                 addressed_full: std::array::from_fn(|_| OnceCell::new()),
+                gguf: OnceCell::new(),
             })
         }
 
@@ -614,9 +658,15 @@ mod gpu {
             scratch: &MlpBatchScratch,
             dense: &DenseBatchScratch,
             experts: &mut BoundedExperts,
+            handoff: Option<&mut DecodeHandoff>,
             status: &DeviceStatus,
         ) -> Result<Buffer> {
             validate_rows(rows)?;
+            if experts.is_gguf() {
+                return self.run_gguf(
+                    stream, hidden, rows, scratch, dense, experts, handoff, status,
+                );
+            }
             ensure!(
                 rows <= scratch.capacity && hidden.byte_len() >= rows * HIDDEN * 2,
                 "MLP device input or workspace is too small"
@@ -627,13 +677,7 @@ mod gpu {
             if full {
                 require_full_identity(experts.capacity(), &residency)?;
             }
-            let map = upload(
-                &self.metal,
-                &residency
-                    .iter()
-                    .flat_map(|slot| slot.to_le_bytes())
-                    .collect::<Vec<_>>(),
-            )?;
+            let map = &scratch.unbiased_hints;
             let pipelines = self.full_pipelines()?;
             let base = &scratch.base;
             let batch = stream.batch()?;
@@ -646,9 +690,9 @@ mod gpu {
                     batch,
                     RoutingBuffers {
                         logits_bf16: &base.logits,
-                        gate_slots: &map,
-                        up_slots: &map,
-                        down_slots: &map,
+                        gate_slots: map,
+                        up_slots: map,
+                        down_slots: map,
                         ids: &base.ids,
                         scores_bf16: &base.scores,
                         changed: &base.changed,
@@ -669,8 +713,13 @@ mod gpu {
                         rows.min(128),
                     )?;
                 }
-                status.encode_bf16_count(batch, hidden, rows * HIDDEN)?;
-                status.encode_bf16_count(batch, &base.logits, rows * EXPERTS)?;
+                status.encode_bf16_pair(
+                    batch,
+                    hidden,
+                    rows * HIDDEN,
+                    &base.logits,
+                    rows * EXPERTS,
+                )?;
                 Some(stream.flush_marked()?)
             } else {
                 None
@@ -718,8 +767,13 @@ mod gpu {
             if route_done.is_some() {
                 stream.flush()?;
             } else {
-                status.encode_bf16_count(batch, hidden, rows * HIDDEN)?;
-                status.encode_bf16_count(batch, &base.logits, rows * EXPERTS)?;
+                status.encode_bf16_pair(
+                    batch,
+                    hidden,
+                    rows * HIDDEN,
+                    &base.logits,
+                    rows * EXPERTS,
+                )?;
             }
 
             if full {
@@ -915,7 +969,11 @@ mod gpu {
                 "MLP batch requires complete finite BF16 rows"
             );
             let input = upload(&self.metal, hidden)?;
-            let scratch = MlpBatchScratch::new(&self.metal, rows)?;
+            let scratch = if experts.is_gguf() {
+                MlpBatchScratch::new_gguf(&self.metal, rows)?
+            } else {
+                MlpBatchScratch::new(&self.metal, rows)?
+            };
             let dense = DenseBatchScratch::new(&self.metal, self.dense_scratch_bytes(rows)?)?;
             let status = DeviceStatus::new(&self.metal)?;
             let mut stream = self.metal.stream()?;
@@ -926,6 +984,7 @@ mod gpu {
                 &scratch,
                 &dense,
                 experts,
+                None,
                 &status,
             )?;
             stream.wait()?;
@@ -1541,25 +1600,56 @@ mod gpu {
             // IQ2 never reads the absent qh/sch placeholder bindings. Batch
             // retains every stream, including aliases, until completion.
             unsafe {
-                batch.dispatch_1d(
-                    if source_sorted {
-                        &pipelines.sorted_schedule
-                    } else {
-                        &pipelines.schedule
-                    },
-                    &[
-                        Binding {
-                            buffer: sorted_ids,
-                            offset: start * 4,
+                if experts.capacity() == EXPERTS
+                    && start == 0
+                    && slot_map.is_none()
+                    && original_pairs.is_none()
+                    && !source_sorted
+                    && physical_chunk.is_none()
+                    && !addressed
+                {
+                    ensure!(tile_tokens == 32, "full-resident schedule requires tile32");
+                    if scratch.full_schedule.get().is_none() {
+                        ensure!(
+                            scratch
+                                .full_schedule
+                                .set(FullSchedule::new(&self.metal)?)
+                                .is_ok(),
+                            "full-resident schedule is already initialized"
+                        );
+                    }
+                    scratch.full_schedule.get().unwrap().encode(
+                        batch,
+                        ScheduleBuffers {
+                            ids: sorted_ids,
+                            order: &scratch.order,
+                            schedule: &scratch.schedule,
+                            total: &scratch.total,
+                            activation: &scratch.packed_activation,
                         },
-                        binding(&dims),
-                        binding(&scratch.order),
-                        binding(&scratch.schedule),
-                        binding(&scratch.total),
-                    ],
-                    EXPERTS,
-                    EXPERTS,
-                )?;
+                        pairs,
+                    )?;
+                } else {
+                    batch.dispatch_1d(
+                        if source_sorted {
+                            &pipelines.sorted_schedule
+                        } else {
+                            &pipelines.schedule
+                        },
+                        &[
+                            Binding {
+                                buffer: sorted_ids,
+                                offset: start * 4,
+                            },
+                            binding(&dims),
+                            binding(&scratch.order),
+                            binding(&scratch.schedule),
+                            binding(&scratch.total),
+                        ],
+                        EXPERTS,
+                        EXPERTS,
+                    )?;
+                }
                 if let Some(original) = original_pairs {
                     let pair_count = (pairs as u32).to_le_bytes();
                     batch.dispatch_1d_with_inline(
@@ -1721,12 +1811,16 @@ mod gpu {
                     let codec =
                         |g: crate::iqk::Geometry| if g.codec() == Codec::Iq3K { 3 } else { 2 };
                     let dims = encoded(&[pairs as u32, codec(gg), codec(dg), u32::from(capture)])?;
-                    batch.dispatch_1d(
-                        &pipelines.schedule,
-                        &[&scratch.ids, &dims, &order, &schedule, &total]
-                            .map(|buffer| Binding { buffer, offset: 0 }),
-                        EXPERTS,
-                        EXPERTS,
+                    FullSchedule::new(&self.metal)?.encode(
+                        &mut batch,
+                        ScheduleBuffers {
+                            ids: &scratch.ids,
+                            order: &order,
+                            schedule: &schedule,
+                            total: &total,
+                            activation: &activation,
+                        },
+                        pairs,
                     )?;
                     let mut bindings = vec![Binding {
                         buffer: &x,
@@ -2100,8 +2194,41 @@ mod gpu {
     }
 
     #[cfg(test)]
+    mod prefill_hint_tests;
+
+    #[cfg(test)]
     mod device_mapping_tests {
         use super::*;
+
+        #[test]
+        fn native_and_gguf_scratch_preserve_bf16_logits_and_hint_inventory() -> Result<()> {
+            let metal = Metal::new()?;
+            for capacity in [2, 17] {
+                let before = metal.memory_stats()?.live_requested_buffer_bytes;
+                let native = MlpBatchScratch::new(&metal, capacity)?;
+                let gguf = MlpBatchScratch::new_gguf(&metal, capacity)?;
+                assert_eq!(
+                    metal.memory_stats()?.live_requested_buffer_bytes - before,
+                    (native.byte_len() + gguf.byte_len()) as u64
+                );
+                assert_eq!(
+                    native.byte_len(),
+                    capacity * 94_610 + (512 + (capacity * 10).div_ceil(8)) * 12 + 4 + 2048
+                );
+                for scratch in [&native, &gguf] {
+                    assert_eq!(scratch.base.logits.byte_len(), capacity * 512 * 2);
+                    assert_eq!(scratch.unbiased_hints.byte_len(), 2048);
+                    assert_eq!(
+                        read(&scratch.unbiased_hints)?,
+                        512u32.to_le_bytes().repeat(512)
+                    );
+                }
+                assert_eq!(gguf.byte_len() - native.byte_len(), capacity * 89600);
+                assert!(native.gguf_up.is_none());
+                assert!(gguf.gguf_up.is_some());
+            }
+            Ok(())
+        }
 
         include!("mlp_batch/wide_grouped_tests.rs");
 
@@ -2742,7 +2869,7 @@ mod tests {
 
     #[test]
     fn projected_logits_scan_rejects_invalid_geometry_before_read() {
-        for rows in [0, 1, 4097, usize::MAX] {
+        for rows in [0, 1, crate::prefill_capacity::MAX_ROWS + 1, usize::MAX] {
             let mut called = false;
             assert!(
                 validate_projected_logits(rows, |_, _| {
@@ -2772,13 +2899,13 @@ mod tests {
         for rows in [2, 3, 64, 409, 410, 512, 1024, 2048, 2049, 4096] {
             assert!(validate_rows(rows).is_ok());
         }
-        for rows in [0, 1, 4097, usize::MAX] {
+        for rows in [0, 1, crate::prefill_capacity::MAX_ROWS + 1, usize::MAX] {
             assert!(validate_rows(rows).is_err());
         }
     }
     #[test]
     fn wide_source_groups_preserve_every_pair_and_visit_each_source_once() {
-        let rows = 4096;
+        let rows = crate::prefill_capacity::MAX_ROWS;
         let ids: Vec<_> = (0..rows)
             .flat_map(|row| {
                 (0..ROUTES).map(move |route| ((row * 13 + route * 37) % EXPERTS) as u32)

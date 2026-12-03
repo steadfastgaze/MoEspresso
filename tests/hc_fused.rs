@@ -104,7 +104,9 @@ impl SplitCell {
             "{}\n{SPLIT_SOURCE}",
             include_str!("../kernels/metal/hc.metal")
         );
-        let norm = metal.compile_msl_strict(&source, "hc_norm").unwrap();
+        let norm = metal
+            .compile_msl_strict(include_str!("../kernels/metal/hc_norm.metal"), "hc_norm")
+            .unwrap();
         let front = metal
             .compile_msl_strict(&source, "reference_front")
             .unwrap();

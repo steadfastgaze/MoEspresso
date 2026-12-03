@@ -5,7 +5,9 @@ mod gpu {
     use crate::dense_batch::{DenseBatch, DenseBatchScratch};
     use crate::kvarn_pending::{PendingKvarnRows, ReconstructedKvarnRows};
     use crate::metal::{Batch, Binding, Buffer, Metal, Pipeline};
-    use crate::package::{Package, WeightFormat};
+    use crate::package::Package;
+    #[cfg(test)]
+    use crate::package::WeightFormat;
     use crate::qsa_batch_projection::QsaBatchProjected;
     use crate::qsa_index::QsaChunkIndexScratch;
     use anyhow::{Result, ensure};
@@ -100,8 +102,8 @@ mod gpu {
                 projected: QsaBatchProjected::new(metal, capacity)?,
                 index: QsaChunkIndexScratch::new(metal, capacity, max_positions)?,
                 selected: PendingKvarnRows::new(metal, 64)?,
-                effective_valid: metal.shared_buffer(64 * SELECTED)?,
-                safe_counts: metal.shared_buffer(64 * 4)?,
+                effective_valid: metal.shared_buffer(capacity.max(64) * SELECTED)?,
+                safe_counts: metal.shared_buffer(capacity.max(64) * 4)?,
                 online_partials: metal.shared_buffer(24 * 64 * (2 + 256) * 4)?,
                 output: QsaBatchAttentionOutput::new_device(metal, capacity)?,
             })
@@ -126,6 +128,7 @@ mod gpu {
         value_gate: Pipeline,
         online_mm: Pipeline,
         indexed_mm: Pipeline,
+        indexed_vec4_mm: Pipeline,
         online_tile: Pipeline,
         online_merge: Pipeline,
     }
@@ -145,7 +148,7 @@ mod gpu {
             );
             let weight = package.direct_weight(&format!("layers.{layer}.mixer.module.o_proj"))?;
             ensure!(
-                weight.format == WeightFormat::Q6K && weight.shape == [HIDDEN, EXPANDED],
+                weight.format.is_quantized_projection() && weight.shape == [HIDDEN, EXPANDED],
                 "QSA output projection geometry differs"
             );
             Self::from_projection(metal, DenseBatch::new(metal, &weight)?)
@@ -156,6 +159,8 @@ mod gpu {
             let value_gate = metal.compile_msl_strict(SOURCE, "qsa_selected_value_gate")?;
             let online_mm = metal.compile_msl_strict(SOURCE, "qsa_prefill_online_mm")?;
             let indexed_mm = metal.compile_msl_strict(SOURCE, "qsa_prefill_indexed_mm")?;
+            let indexed_vec4_mm =
+                metal.compile_msl_strict(SOURCE, "qsa_prefill_indexed_vec4_mm")?;
             let online_tile = metal.compile_msl_strict(
                 include_str!("../kernels/metal/qsa_online.metal"),
                 "qsa_online_tile",
@@ -178,6 +183,7 @@ mod gpu {
                 value_gate,
                 online_mm,
                 indexed_mm,
+                indexed_vec4_mm,
                 online_tile,
                 online_merge,
             })
@@ -281,6 +287,39 @@ mod gpu {
             Ok(())
         }
 
+        fn indexed_pipeline(
+            &self,
+            keys: Binding<'_>,
+            values: Binding<'_>,
+            bytes: usize,
+        ) -> Result<&Pipeline> {
+            for binding in [keys, values] {
+                ensure!(
+                    bytes > 0
+                        && binding
+                            .offset
+                            .checked_add(bytes)
+                            .is_some_and(|end| end <= binding.buffer.byte_len()),
+                    "indexed attention binding extent differs"
+                );
+            }
+            // Buffer offsets carry no alignment guarantee, and an unavailable GPU
+            // address retains the scalar path after the full span is validated.
+            let aligned = [keys, values].iter().all(|binding| {
+                binding
+                    .buffer
+                    .gpu_address(binding.offset, bytes)
+                    .is_ok_and(|address| address.is_multiple_of(16))
+            });
+            Ok(
+                if aligned && self.indexed_vec4_mm.max_threads_per_threadgroup() >= 128 {
+                    &self.indexed_vec4_mm
+                } else {
+                    &self.indexed_mm
+                },
+            )
+        }
+
         /// Native arithmetic with logical-ID addressing into ordered reconstructed rows.
         #[allow(clippy::too_many_arguments)]
         pub(crate) unsafe fn encode_tile_reconstructed(
@@ -312,7 +351,7 @@ mod gpu {
                 .checked_mul(2051 * 4)
                 .ok_or_else(|| anyhow::anyhow!("indexed selector extent overflow"))?;
             ensure!(
-                (9..=64).contains(&rows) && end <= output.rows,
+                rows >= 9 && end <= output.rows,
                 "indexed attention requires a matrix tile"
             );
             ensure!(
@@ -367,10 +406,12 @@ mod gpu {
                 (&geometry, 0),
             ]
             .map(|(buffer, offset)| Binding { buffer, offset });
+            let pipeline =
+                self.indexed_pipeline(bindings[2], bindings[3], reconstructed_rows * 1024)?;
             // SAFETY: Guarded IDs precede this dispatch and the kernel also
             // rejects negative/future/out-of-reconstruction IDs before access.
             unsafe {
-                batch.dispatch_1d(&self.indexed_mm, &bindings, rows * 2 * 128, 128)?;
+                batch.dispatch_1d(pipeline, &bindings, rows * 2 * 128, 128)?;
             }
             Ok(())
         }
@@ -382,7 +423,8 @@ mod gpu {
         pub fn allocate_output(&self, rows: usize) -> Result<QsaBatchAttentionOutput> {
             ensure!(
                 (2..=crate::prefill_capacity::MAX_ROWS).contains(&rows),
-                "QSA batch requires 2 through 4096 rows"
+                "QSA batch requires 2 through {} rows",
+                crate::prefill_capacity::MAX_ROWS
             );
             QsaBatchAttentionOutput::new(&self.metal, rows)
         }
@@ -511,6 +553,8 @@ mod gpu {
 
     #[cfg(test)]
     mod prefill_tests;
+    #[cfg(test)]
+    mod prefix_batch_tests;
 }
 
 #[cfg(target_os = "macos")]

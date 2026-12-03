@@ -51,6 +51,10 @@ pub struct ServeOptions {
     pub max_context: usize,
     pub thinking: bool,
     pub decode_mode: RoutingMode,
+    /// Load the draft block and decode speculatively.
+    pub speculate: bool,
+    /// Keep the sampling distribution under speculation.
+    pub exact_speculation: bool,
     pub cache: Option<ServeCacheOptions>,
     /// Validated budget for automatic bounded expert adjustment.
     pub expert_capacity_control: Option<crate::memory::ExpertCapacityControlBudget>,
@@ -530,6 +534,8 @@ impl State {
             decode_mode: self.options.decode_mode,
             sampling: input.sampling,
             seed,
+            speculate: self.engine.speculation_enabled(),
+            exact_speculation: self.options.exact_speculation,
         }
     }
 
@@ -889,12 +895,15 @@ pub fn serve_with_prefill_capacity(
     }
     let sampling_defaults = SamplingOptions::from_package(&package)?;
     let tokenizer = TextTokenizer::load(&package)?;
-    let engine = Engine::load_with_prefill_capacity(
+    let mut engine = Engine::load_with_prefill_capacity(
         &package,
         options.expert_capacity,
         options.max_context,
         prefill_capacity,
     )?;
+    if options.speculate {
+        engine.enable_speculation(&package)?;
+    }
     eprintln!("prefill workspace capacity={prefill_capacity}");
     if let Some(disk) = options.cache.as_ref().and_then(|cache| cache.disk.as_ref()) {
         let first =
@@ -986,8 +995,8 @@ pub fn serve_with_prefill_capacity(
     let address = format!("127.0.0.1:{}", options.port);
     let server = Server::http(&address).map_err(|error| anyhow!("bind {address}: {error}"))?;
     eprintln!(
-        "serving {} on http://{address}/v1/chat/completions (serial, expert_capacity={}, max_context={})",
-        package.artifact_id, options.expert_capacity, options.max_context
+        "☕ serving {} on http://{address}/v1/chat/completions (serial, expert_capacity={}, max_context={}, mtp={})",
+        package.artifact_id, options.expert_capacity, options.max_context, options.speculate
     );
     let mut state = State {
         package,
@@ -1142,6 +1151,7 @@ mod tests {
             generation_seconds: Some(0.75),
             ready_to_first_token_seconds: Some(0.5),
             prompt_cache: crate::generation::PromptCacheStats::default(),
+            speculation: (0, 0),
         };
         assert_eq!(usage(stats)["completion_tokens"], 3);
         assert_eq!(usage(stats)["moespresso"]["first_token_seconds"], 0.25);
@@ -1192,6 +1202,7 @@ mod tests {
                 disk_checkpoint_write_seconds: 0.2,
                 capacity_changed: true,
             },
+            speculation: (0, 0),
         };
         let value = usage(stats);
         assert_eq!(value["prompt_tokens"], 1537);

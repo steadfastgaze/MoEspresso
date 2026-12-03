@@ -296,11 +296,7 @@ mod tests {
                 Layer::Gdn(block) => block.experts_mut(),
                 Layer::Qsa(block) => block.mlp.experts_mut(),
             };
-            pool.chunk_projection(10, crate::package::Projection::Down)?
-                .0
-                .stream_bindings()[0]
-                .buffer
-                .clone()
+            pool.test_slot_projection_bindings(160)?[2].buffer.clone()
         };
         let mut late_reader = engine.metal.batch()?;
         late_reader.use_indirect_reads(&[&late_buffer])?;
@@ -427,7 +423,12 @@ mod tests {
         assert!(Rc::ptr_eq(&stable_identity, &engine.cache_identity));
         let residents = engine.resident_experts()?;
         let before_recovery = engine.memory_stats()?.live_requested_buffer_bytes;
-        let metadata_overlap = 511 * 18 * 8 * engine.layers.len() as u64;
+        let addresses_per_slot = if package.gguf_model().is_some() {
+            3
+        } else {
+            18
+        };
+        let metadata_overlap = 511 * addresses_per_slot * 8 * engine.layers.len() as u64;
         let preparation = per_slot * 64 + metadata_overlap;
         assert!(
             engine

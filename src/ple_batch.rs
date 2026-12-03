@@ -11,7 +11,9 @@ mod gpu {
     use crate::device_status::DeviceStatus;
     use crate::metal::{Batch, Binding, Buffer, Metal, Pipeline, Stream};
     use crate::model::{MixerKind, QwenConfig};
-    use crate::package::{DirectWeight, Package, WeightFormat};
+    use crate::package::Package;
+    use crate::ple::PleSharedWeights;
+    use crate::ple::parameters;
     use crate::ple::{DevicePleState, PleRows, PleState};
 
     const SOURCE: &str = include_str!("../kernels/metal/ple_batch.metal");
@@ -22,15 +24,6 @@ mod gpu {
     const HEADS: usize = 16;
     const HISTORY: usize = 9;
     const VOCAB: u32 = 248_320;
-
-    fn words(bytes: &[u8]) -> Vec<u16> {
-        bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
-            .collect()
-    }
 
     fn upload_words(metal: &Metal, input: &[u16]) -> Result<Buffer> {
         let buffer = metal.shared_buffer(input.len() * 2)?;
@@ -78,23 +71,6 @@ mod gpu {
             "{label} contains nonfinite BF16 values"
         );
         Ok(())
-    }
-
-    fn weight(
-        package: &Package,
-        name: &str,
-        format: WeightFormat,
-        shape: &[usize],
-    ) -> Result<DirectWeight> {
-        let weight = package.direct_weight(name)?;
-        ensure!(
-            weight.format == format && weight.shape == shape,
-            "PLE batch {name} parameter geometry differs"
-        );
-        if format == WeightFormat::Bf16 {
-            finite(&words(&weight.bytes), name)?;
-        }
-        Ok(weight)
     }
 
     struct Scratch {
@@ -288,20 +264,10 @@ mod gpu {
     }
 
     impl PleBatch {
-        pub fn new(metal: &Metal, package: &Package) -> Result<Self> {
-            Self::build(metal, package, None)
-        }
         pub(crate) fn from_decode(
             metal: &Metal,
             package: &Package,
             source: &crate::ple::Qwen4Ple,
-        ) -> Result<Self> {
-            Self::build(metal, package, Some(source.shared_matrices()))
-        }
-        fn build(
-            metal: &Metal,
-            package: &Package,
-            shared: Option<[crate::kquant::DeviceMatrix; 2]>,
         ) -> Result<Self> {
             let config = QwenConfig::from_package(package)?;
             ensure!(
@@ -309,41 +275,32 @@ mod gpu {
                 "PLE batch must precede Qwen layer 1 GDN"
             );
             let rows = PleRows::new(package)?;
-            let matrix = |slot: usize, name: &str, shape: [usize; 2]| -> Result<DenseBatch> {
-                if let Some(ref matrices) = shared {
-                    matrices[slot].check(WeightFormat::Q6K, shape)?;
-                    DenseBatch::from_matrix(matrices[slot].clone())
-                } else {
-                    DenseBatch::new(metal, &weight(package, name, WeightFormat::Q6K, &shape)?)
-                }
+            let PleSharedWeights {
+                matrices,
+                norm_key,
+                norm_query,
+                norm_conv,
+                conv: conv_weight,
+                gamma,
+                conv_f32,
+            } = source.shared_weights();
+            let matrix = |slot: usize, shape: [usize; 2]| -> Result<DenseBatch> {
+                let matrix = &matrices[slot];
+                let format = matrix.geometry().format();
+                ensure!(
+                    format.is_quantized_projection(),
+                    "shared PLE matrix storage differs"
+                );
+                matrix.check(format, shape)?;
+                DenseBatch::from_matrix(matrix.clone())
             };
-            let key = matrix(0, "layers.1.ple.key_proj", [EXPANDED, WIDTH])?;
-            let value = matrix(1, "layers.1.ple.value_proj", [WIDTH, WIDTH])?;
-            let norm_key = weight(
-                package,
-                "layers.1.ple.norm_key",
-                WeightFormat::Bf16,
-                &[EXPANDED],
-            )?;
-            let norm_query = weight(
-                package,
-                "layers.1.ple.norm_query",
-                WeightFormat::Bf16,
-                &[EXPANDED],
-            )?;
-            let norm_conv = weight(
-                package,
-                "layers.1.ple.norm_conv",
-                WeightFormat::Bf16,
-                &[EXPANDED],
-            )?;
-            let conv = weight(
-                package,
-                "layers.1.ple.conv1d",
-                WeightFormat::Bf16,
-                &[EXPANDED, 1, 4],
-            )?;
-            let source = format!("{NORM_SOURCE}\n{SOURCE}");
+            let key = matrix(0, [EXPANDED, WIDTH])?;
+            let value = matrix(1, [WIDTH, WIDTH])?;
+            let source = parameters::source(
+                &format!("{NORM_SOURCE}\n{}\n{SOURCE}", crate::hc::NORM_SOURCE),
+                gamma,
+                conv_f32,
+            );
             let pipeline = |name: &str, threads: usize| -> Result<Pipeline> {
                 let pipeline = metal.compile_msl_strict(&source, name)?;
                 ensure!(
@@ -361,14 +318,21 @@ mod gpu {
                 rows,
                 key,
                 value,
-                norm_key: upload_words(metal, &words(&norm_key.bytes))?,
-                norm_query: upload_words(metal, &words(&norm_query.bytes))?,
-                norm_conv: upload_words(metal, &words(&norm_conv.bytes))?,
-                conv_weight: upload_words(metal, &words(&conv.bytes))?,
+                norm_key,
+                norm_query,
+                norm_conv,
+                conv_weight,
                 epsilon,
                 flags,
                 dummy: metal.shared_buffer(2)?,
-                norm: pipeline("hc_batch_norm", 640)?,
+                norm: pipeline(
+                    if gamma {
+                        "hc_batch_norm_gamma"
+                    } else {
+                        "hc_batch_norm"
+                    },
+                    640,
+                )?,
                 dot: pipeline("ple_batch_gate_dot", 640)?,
                 gate: pipeline("ple_batch_gate_scalar", 64)?,
                 flat: pipeline("ple_batch_flat", 256)?,
@@ -564,7 +528,8 @@ mod gpu {
             let rows = tokens.len();
             ensure!(
                 (2..=crate::prefill_capacity::MAX_ROWS).contains(&rows),
-                "PLE batch supports 2 through 4096 rows"
+                "PLE batch supports 2 through {} rows",
+                crate::prefill_capacity::MAX_ROWS
             );
             ensure!(
                 hidden_bf16.len() == rows * EXPANDED,
@@ -599,7 +564,8 @@ mod gpu {
             let rows = tokens.len();
             ensure!(
                 (2..=crate::prefill_capacity::MAX_ROWS).contains(&rows),
-                "PLE batch supports 2 through 4096 rows"
+                "PLE batch supports 2 through {} rows",
+                crate::prefill_capacity::MAX_ROWS
             );
             ensure!(
                 hidden.byte_len() >= rows * EXPANDED * 2,
@@ -725,6 +691,181 @@ mod gpu {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn gguf_gamma_grouped_norms_match_independent_unit_rms_reference() -> Result<()> {
+            let metal = Metal::new()?;
+            let single = metal.compile_msl_strict(crate::hc::NORM_SOURCE, "hc_norm_gamma")?;
+            let batched =
+                metal.compile_msl_strict(crate::hc::NORM_SOURCE, "hc_batch_norm_gamma")?;
+            let input = upload_words(&metal, &vec![bf16::ONE.to_bits(); EXPANDED])?;
+            let values = [0.5f32, 1.25, -0.5, 0.0];
+            let bytes: Vec<_> = values
+                .into_iter()
+                .flat_map(|value| std::iter::repeat_n(value, WIDTH))
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            let weight = metal.shared_buffer(bytes.len())?;
+            weight.write_bytes(0, &bytes)?;
+            let epsilon = metal.shared_buffer(4)?;
+            epsilon.write_bytes(0, &1e-6f32.to_le_bytes())?;
+            let flags = metal.shared_buffer(8)?;
+            flags.write_bytes(0, &[0; 8])?;
+            let dummy = metal.shared_buffer(2)?;
+            let outputs = [
+                metal.shared_buffer(EXPANDED * 2)?,
+                metal.shared_buffer(EXPANDED * 2)?,
+            ];
+            let updated = [
+                metal.shared_buffer(EXPANDED * 2)?,
+                metal.shared_buffer(EXPANDED * 2)?,
+            ];
+            let mut batch = metal.batch()?;
+            for (index, pipeline) in [&single, &batched].into_iter().enumerate() {
+                let bindings = [
+                    &input,
+                    &weight,
+                    &dummy,
+                    &dummy,
+                    &outputs[index],
+                    &updated[index],
+                    &epsilon,
+                    &flags,
+                ]
+                .map(|buffer| Binding { buffer, offset: 0 });
+                // SAFETY: Four complete unit branches, raw FP32 gammas, no pending injection.
+                unsafe {
+                    batch.dispatch_1d(
+                        pipeline,
+                        &bindings,
+                        if index == 0 { 4 * 640 } else { 640 },
+                        640,
+                    )?;
+                }
+            }
+            batch.submit().wait()?;
+            let expected: Vec<_> = values
+                .into_iter()
+                .flat_map(|gamma| {
+                    std::iter::repeat_n(
+                        bf16::from_f32((f64::from(gamma) / (1.0f64 + 1e-6).sqrt()) as f32)
+                            .to_bits(),
+                        WIDTH,
+                    )
+                })
+                .collect();
+            for output in outputs {
+                assert_eq!(read_words(&output, EXPANDED)?, expected);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn gguf_f32_conv_taps_preserve_cancellation_in_decode_and_batch() -> Result<()> {
+            let metal = Metal::new()?;
+            let source = parameters::source(&format!("{NORM_SOURCE}\n{SOURCE}"), false, true);
+            let decode = metal.compile_msl_strict(&source, "ple_decode_conv_residual")?;
+            let fused = metal.compile_msl_strict(&source, "ple_prefill_fused_conv_residual")?;
+            let diagnostic = metal.compile_msl_strict(&source, "ple_batch_conv")?;
+            let previous = history(&metal, &[256.0, 0.0, 0.0, 256.0, 0.0, 0.0, 0.0, 0.0, 0.0])?;
+            let fused_history =
+                history(&metal, &[256.0, 0.0, 0.0, 256.0, 0.0, 0.0, 0.0, 0.0, 0.0])?;
+            let zero = upload_words(&metal, &vec![0; EXPANDED])?;
+            let mut taps = vec![0.0f32; EXPANDED * 4];
+            taps[..4].copy_from_slice(&[(1.0 + 1.0 / 256.0), -1.0, 0.0, 0.0]);
+            let weight = metal.shared_buffer(taps.len() * 4)?;
+            weight.write_bytes(
+                0,
+                &taps
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )?;
+            let outputs = [
+                metal.shared_buffer(EXPANDED * 2)?,
+                metal.shared_buffer(EXPANDED * 2)?,
+                metal.shared_buffer(EXPANDED * 2)?,
+            ];
+            let next = metal.shared_buffer(HISTORY * EXPANDED * 2)?;
+            let diagnostic_next = metal.shared_buffer(HISTORY * EXPANDED * 2)?;
+            let convolved = metal.shared_buffer(EXPANDED * 2)?;
+            let rows = metal.shared_buffer(4)?;
+            rows.write_bytes(0, &1u32.to_le_bytes())?;
+            let mut batch = metal.batch()?;
+            // SAFETY: Complete histories and raw FP32 taps, each output has a separate owner.
+            unsafe {
+                batch.dispatch_1d(
+                    &decode,
+                    &[&previous, &zero, &weight, &zero, &zero, &outputs[0], &next]
+                        .map(|buffer| Binding { buffer, offset: 0 }),
+                    EXPANDED,
+                    128,
+                )?;
+                batch.dispatch_1d(
+                    &fused,
+                    &[
+                        &zero,
+                        &zero,
+                        &zero,
+                        &fused_history,
+                        &weight,
+                        &outputs[1],
+                        &rows,
+                    ]
+                    .map(|buffer| Binding { buffer, offset: 0 }),
+                    EXPANDED,
+                    128,
+                )?;
+                batch.dispatch_1d(
+                    &diagnostic,
+                    &[
+                        &previous,
+                        &zero,
+                        &weight,
+                        &zero,
+                        &convolved,
+                        &outputs[2],
+                        &diagnostic_next,
+                        &rows,
+                    ]
+                    .map(|buffer| Binding { buffer, offset: 0 }),
+                    HISTORY * EXPANDED,
+                    128,
+                )?;
+            }
+            batch.submit().wait()?;
+            // FP64 arithmetic gives 256*(1+1/256)-256 = 1 before SiLU, while
+            // rounding these taps to BF16 would cancel to zero.
+            let expected = bf16::from_f32((1.0 / (1.0 + (-1.0f64).exp())) as f32).to_bits();
+            for output in outputs {
+                assert_eq!(read_words(&output, EXPANDED)?[0], expected);
+            }
+            Ok(())
+        }
+
+        #[test]
+        #[ignore = "requires selected GGUF and exclusive Metal ownership"]
+        fn selected_gguf_decode_batch_share_raw_ple_parameters() -> Result<()> {
+            let package = Package::open(
+                std::env::var_os("MOESPRESSO_TEST_PACKAGE")
+                    .context("MOESPRESSO_TEST_PACKAGE is required")?,
+            )?;
+            let metal = Metal::new()?;
+            let decode = crate::ple::Qwen4Ple::new(&metal, &package)?;
+            let shared = decode.shared_weights();
+            let batch = PleBatch::from_decode(&metal, &package, &decode)?;
+            ensure!(
+                shared.gamma
+                    && shared.conv_f32
+                    && batch.norm_key.byte_len() == EXPANDED * 4
+                    && batch.norm_key.shares_allocation(&shared.norm_key)
+                    && batch.norm_query.shares_allocation(&shared.norm_query)
+                    && batch.norm_conv.shares_allocation(&shared.norm_conv)
+                    && batch.conv_weight.shares_allocation(&shared.conv),
+                "PLE decode/batch raw parameter identity differs"
+            );
+            Ok(())
+        }
 
         fn row_input(metal: &Metal, values: &[f32]) -> Result<Buffer> {
             let mut words = vec![0u16; values.len() * EXPANDED];

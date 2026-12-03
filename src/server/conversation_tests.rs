@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::adaptive_memory::{Boundary, Controller};
-use crate::memory::{ExpertCapacityControlBudget, PackageFootprint};
+use crate::memory::{
+    CapacityPlan, ExpertCapacityControlBudget, PackageFootprint, speculates_by_default,
+};
 use std::os::unix::fs::DirBuilderExt;
 use std::thread;
 
@@ -100,23 +102,60 @@ fn qualify_growth(state: &mut State, first: u64) -> Result<()> {
     Ok(())
 }
 
-fn fixture(write_depth: usize, mode: DiskCacheMode) -> Result<(CacheRoot, State, Server)> {
-    let package = Package::open(std::env::var("MOESPRESSO_TEST_PACKAGE")?)?;
-    let footprint = PackageFootprint::from_package(&package)?;
+// The byte budgets admit about 122 initial and 185 maximum slots of IQ2_XXS
+// GGUF rows (71,516,160 bytes per slot). Larger rows add their extra bytes
+// for those slot counts, so every package exercises the same resizing steps.
+// The budgets stand for what remains after the speculation reserve that serving
+// subtracts before planning expert capacity, so the fixture applies the default
+// rule of `serve` to its own plan: it drafts when the package declares a
+// prediction block and the planned pool reaches the adaptive floor.
+const BUDGET_SLOT_BYTES: u64 = 71_516_160;
+
+fn fixture_admission(package: &Package) -> Result<(CapacityPlan, ExpertCapacityControlBudget)> {
+    let footprint = PackageFootprint::from_package(package)?;
+    let extra = footprint
+        .packed_expert_bytes_per_uniform_slot
+        .saturating_sub(BUDGET_SLOT_BYTES);
     let (selected, plan) = footprint.plan_ordinary_capacity_with_cache_budgets(
         131072,
         u64::MAX,
-        21_230_125_056,
+        21_230_125_056 + 122 * extra,
         2 << 30,
         1 << 30,
         1 << 29,
     )?;
     let budget = ExpertCapacityControlBudget::from_admission(&footprint, &selected, &plan)?
-        .with_operating_budget(&footprint, &selected, 131072, 512, 25_726_861_312)?;
+        .with_operating_budget(
+            &footprint,
+            &selected,
+            131072,
+            512,
+            25_726_861_312 + 185 * extra,
+        )?;
     ensure!(
         plan.slots > 64 && plan.slots < budget.maximum_capacity(),
         "test requires room to shrink and grow"
     );
+    Ok((plan, budget))
+}
+
+/// Load an engine that drafts when the serving options do, because a
+/// speculative engine writes cache checkpoints under its own producer version.
+fn load_engine(package: &Package, options: &ServeOptions) -> Result<Engine> {
+    let mut engine = Engine::load(package, options.expert_capacity, options.max_context)?;
+    if options.speculate {
+        engine.enable_speculation(package)?;
+    }
+    Ok(engine)
+}
+
+fn restart_capacity(previous: usize) -> usize {
+    if previous == 128 { 112 } else { 128 }
+}
+
+fn fixture(write_depth: usize, mode: DiskCacheMode) -> Result<(CacheRoot, State, Server)> {
+    let package = Package::open(std::env::var("MOESPRESSO_TEST_PACKAGE")?)?;
+    let (plan, budget) = fixture_admission(&package)?;
     let root = CacheRoot(std::env::temp_dir().join(format!(
         "moespresso-conversation-{}-{}",
         std::process::id(),
@@ -128,6 +167,8 @@ fn fixture(write_depth: usize, mode: DiskCacheMode) -> Result<(CacheRoot, State,
         max_context: 131072,
         thinking: false,
         decode_mode: RoutingMode::CachePrior,
+        speculate: speculates_by_default(package.has_prediction_block(), plan.slots),
+        exact_speculation: false,
         cache: Some(ServeCacheOptions {
             memory_retained_bytes: 1 << 30,
             host_overlap_bytes: 3 << 29,
@@ -149,7 +190,7 @@ fn fixture(write_depth: usize, mode: DiskCacheMode) -> Result<(CacheRoot, State,
     };
     std::fs::DirBuilder::new().mode(0o700).create(&root.0)?;
     let tokenizer = TextTokenizer::load(&package)?;
-    let engine = Engine::load(&package, plan.slots, options.max_context)?;
+    let engine = load_engine(&package, &options)?;
     let sampling_defaults = SamplingOptions::from_package(&package)?;
     let mut state = State {
         package,
@@ -376,9 +417,10 @@ fn short_generated_conversation_survives_restart_at_another_capacity() -> Result
     } = state;
     drop(memory_cache);
     drop(disk_cache);
+    let previous_capacity = engine.expert_capacity();
     drop(engine);
-    options.expert_capacity = 128;
-    let engine = Engine::load(&package, options.expert_capacity, options.max_context)?;
+    options.expert_capacity = restart_capacity(previous_capacity);
+    let engine = load_engine(&package, &options)?;
     let mut restarted = State {
         package,
         tokenizer,
@@ -640,9 +682,10 @@ fn prefix_disk_cache_keeps_shared_anchors_without_turn_writes() -> Result<()> {
     } = state;
     drop(memory_cache);
     drop(disk_cache);
+    let previous_capacity = engine.expert_capacity();
     drop(engine);
-    options.expert_capacity = 128;
-    let engine = Engine::load(&package, options.expert_capacity, options.max_context)?;
+    options.expert_capacity = restart_capacity(previous_capacity);
+    let engine = load_engine(&package, &options)?;
     let mut state = State {
         package,
         tokenizer,

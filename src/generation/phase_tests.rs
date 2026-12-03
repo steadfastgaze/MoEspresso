@@ -12,8 +12,30 @@ const CONTEXT: usize = 131072;
 const CACHE_BYTES: u64 = 1 << 30;
 const NARROW: usize = 2048;
 const WIDE: usize = 4096;
+const INTERRUPTED_WIDE_TEXT: &str =
+    "The river crosses the plain. The bridge joins the banks. The town maintains the bridge. ";
 
 use super::request_resources::PhasedPrefill;
+
+fn interrupted_wide_prompt(tokenizer: &TextTokenizer) -> Result<Vec<u32>> {
+    let chat = ChatOptions {
+        thinking: false,
+        ..ChatOptions::default()
+    };
+    let mut content = INTERRUPTED_WIDE_TEXT.repeat(230);
+    loop {
+        let prompt = tokenizer
+            .render(&[json!({"role":"user","content":content})], None, &chat)?
+            .tokens;
+        ensure!(prompt.len() < CONTEXT);
+        // The second chunk needs an eager owner boundary, because a shorter
+        // tail polls only after one second and can finish without a callback.
+        if prompt.len() > WIDE + crate::prefill_capacity::DEFAULT_ROWS {
+            return Ok(prompt);
+        }
+        content.push_str(INTERRUPTED_WIDE_TEXT);
+    }
+}
 
 fn narrow_budget(package: &Package, slots: usize) -> Result<ExpertCapacityControlBudget> {
     narrow_budget_with_disk(package, slots, 0)
@@ -23,6 +45,15 @@ fn narrow_budget_with_disk(
     package: &Package,
     slots: usize,
     disk_io: u64,
+) -> Result<ExpertCapacityControlBudget> {
+    narrow_budget_with_reserve(package, slots, disk_io, 0)
+}
+
+fn narrow_budget_with_reserve(
+    package: &Package,
+    slots: usize,
+    disk_io: u64,
+    phase_reserve: u64,
 ) -> Result<ExpertCapacityControlBudget> {
     let footprint = PackageFootprint::from_package(package)?;
     let mut estimate =
@@ -44,8 +75,9 @@ fn narrow_budget_with_disk(
         },
         NARROW,
     )?;
-    let effective =
-        estimate.accounted_component_sum_bytes + footprint.expert_storage_metadata_bytes(slots)?;
+    let effective = estimate.accounted_component_sum_bytes
+        + footprint.expert_storage_metadata_bytes(slots)?
+        + phase_reserve;
     let plan = CapacityPlan {
         slots,
         effective_budget_bytes: effective,
@@ -53,6 +85,39 @@ fn narrow_budget_with_disk(
         remaining_budget_bytes: effective - estimate.accounted_component_sum_bytes,
     };
     ExpertCapacityControlBudget::from_admission(&footprint, &estimate, &plan)
+}
+
+fn provisional_growth_budget(
+    package: &Package,
+    footprint: &PackageFootprint,
+) -> Result<ExpertCapacityControlBudget> {
+    let ordinary =
+        narrow_budget(package, 128)?.with_prefill_width(footprint, CONTEXT, NARROW, NARROW)?;
+    let wide = ordinary.with_prefill_width(footprint, CONTEXT, NARROW, WIDE)?;
+    // This fixture observes one provisional preparation back to 128 slots, so
+    // a wider workspace must leave at least 112 slots for that single aligned
+    // step. Larger model-specific workspaces receive exactly their missing
+    // budget, while admission still selects and caps ordinary expert capacity
+    // at 128.
+    if wide.maximum_capacity() >= 112 {
+        return Ok(ordinary);
+    }
+    let address_overlap =
+        footprint.expert_storage_metadata_bytes(128)? - footprint.expert_layers.len() as u64 * 4;
+    let required = wide.initial_serving_peak_bytes()
+        + (112 - wide.initial_capacity()) as u64 * footprint.packed_expert_bytes_per_uniform_slot
+        + address_overlap;
+    let reserve = required - ordinary.operating_budget_bytes();
+    let ordinary = narrow_budget_with_reserve(package, 128, 0, reserve)?
+        .with_prefill_width(footprint, CONTEXT, NARROW, NARROW)?;
+    ensure!(ordinary.initial_capacity() == 128 && ordinary.maximum_capacity() == 128);
+    ensure!(
+        ordinary
+            .with_prefill_width(footprint, CONTEXT, NARROW, WIDE)?
+            .maximum_capacity()
+            == 112
+    );
+    Ok(ordinary)
 }
 
 fn options(cap: usize) -> GenerationOptions {
@@ -65,6 +130,8 @@ fn options(cap: usize) -> GenerationOptions {
             ..SamplingOptions::default()
         },
         seed: 0,
+        speculate: false,
+        exact_speculation: false,
     }
 }
 
@@ -75,8 +142,7 @@ fn provisional_growth_yields_workspace_and_preserves_generated_cache() -> Result
     let package = Package::open(std::env::var("MOESPRESSO_TEST_PACKAGE")?)?;
     let footprint = PackageFootprint::from_package(&package)?;
     let tokenizer = TextTokenizer::load(&package)?;
-    let budget =
-        narrow_budget(&package, 128)?.with_prefill_width(&footprint, CONTEXT, NARROW, NARROW)?;
+    let budget = provisional_growth_budget(&package, &footprint)?;
     let mut engine = Engine::load_with_prefill_capacity(&package, 128, CONTEXT, NARROW)?;
     let mut cache = PromptPrefixCache::new(&engine, CACHE_BYTES);
     let chat = ChatOptions {
@@ -169,6 +235,7 @@ fn provisional_growth_yields_workspace_and_preserves_generated_cache() -> Result
 
     let mut second = 122;
     for (cap, accepted, pending) in [(20, wide_slots, true), (32, 128, false)] {
+        let first_second = second;
         controller.fix_observation(Duration::from_secs(second), 1);
         controller.begin_request();
         let resumed = generate_with_cache_owned(
@@ -191,6 +258,14 @@ fn provisional_growth_yields_workspace_and_preserves_generated_cache() -> Result
             },
         )?;
         controller.end_request(true);
+        eprintln!(
+            "provisional followup: cap={cap} generated={} finish={:?} seconds={first_second}..{second} capacity={} validation={:?} pending_trial={:?}",
+            resumed.generated_tokens,
+            resumed.finish,
+            engine.expert_capacity(),
+            controller.test_capacity_validation(),
+            controller.test_pending_trial(),
+        );
         if pending {
             ensure!(resumed.prompt_cache.cached_tokens == retained);
         }
@@ -517,12 +592,7 @@ fn interrupted_wide_phase_keeps_live_disk_anchor_for_narrow_restart() -> Result<
             max_io_buffer_bytes: io_bytes,
         },
     };
-    let chat = ChatOptions {
-        thinking: false,
-        ..ChatOptions::default()
-    };
-    let prompt = tokenizer.render(&[json!({"role":"user","content":"The river crosses the plain. The bridge joins the banks. The town maintains the bridge. ".repeat(230)})], None, &chat)?.tokens;
-    ensure!(prompt.len() > WIDE);
+    let prompt = interrupted_wide_prompt(&tokenizer)?;
     {
         let mut engine = Engine::load_with_prefill_capacity(&package, 128, CONTEXT, NARROW)?;
         let mut disk = GenerationDiskCache::new(
@@ -534,6 +604,7 @@ fn interrupted_wide_phase_keeps_live_disk_anchor_for_narrow_restart() -> Result<
         let mut phase = PhasedPrefill::new(budget, &footprint, CONTEXT, CACHE_BYTES, io_bytes)?;
         let cancelled = std::cell::Cell::new(false);
         let mut committed_chunks = 0;
+        let mut cancelled_in_progress = false;
         let stats = generate_with_cache_owned(
             &mut engine,
             &tokenizer,
@@ -549,6 +620,8 @@ fn interrupted_wide_phase_keeps_live_disk_anchor_for_narrow_restart() -> Result<
                 if matches!(event, RequestPhase::CompletedOperation) {
                     if engine.test_prefill_workspace_in_progress() {
                         if committed_chunks > 0 {
+                            ensure!(engine.prefill_chunk_size() == WIDE && phase.is_active());
+                            cancelled_in_progress = true;
                             cancelled.set(true);
                         }
                     } else {
@@ -559,13 +632,28 @@ fn interrupted_wide_phase_keeps_live_disk_anchor_for_narrow_restart() -> Result<
                 Ok(false)
             },
         )?;
-        ensure!(stats.finish == FinishReason::Cancelled && stats.prompt_consumed == WIDE);
+        ensure!(
+            stats.finish == FinishReason::Cancelled && stats.prompt_consumed == WIDE,
+            "wide interruption differed: finish={:?} prompt_consumed={} frontier={} prompt_rows={} committed_chunks={} cancellation_requested={} in_progress={}",
+            stats.finish,
+            stats.prompt_consumed,
+            stats.frontier,
+            prompt.len(),
+            committed_chunks,
+            cancelled.get(),
+            cancelled_in_progress
+        );
+        ensure!(cancelled_in_progress);
         ensure!(
             stats.prompt_cache.disk_checkpoints_written == 1
                 && stats.prompt_cache.last_disk_checkpoint == WIDE,
             "interrupted wider prefill lost its committed live-frontier disk anchor"
         );
-        ensure!(engine.prefill_chunk_size() == NARROW && !phase.is_active());
+        ensure!(
+            engine.prefill_chunk_size() == NARROW
+                && engine.prefill_workspace_ready()
+                && !phase.is_active()
+        );
     }
     let mut engine = Engine::load_with_prefill_capacity(&package, 96, CONTEXT, NARROW)?;
     let mut disk = GenerationDiskCache::new(

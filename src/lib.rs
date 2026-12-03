@@ -17,6 +17,7 @@ pub mod gdn;
 pub mod gdn_batch;
 #[cfg(target_os = "macos")]
 pub mod generation;
+pub(crate) mod ggml;
 pub mod hc;
 pub mod hc_batch;
 mod host_copy;

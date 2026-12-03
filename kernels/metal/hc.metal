@@ -18,64 +18,6 @@ inline ushort hc_sigmoid(ushort input) {
     return x < 0.0f ? y : hc_bf16(1.0f - hc_float(y));
 }
 
-kernel void hc_norm(
-    const device ushort* residual [[buffer(0)]],
-    const device ushort* norm_weight [[buffer(1)]],
-    const device ushort* pending_output [[buffer(2)]],
-    const device ushort* pending_injection [[buffer(3)]],
-    device ushort* normalized [[buffer(4)]],
-    device ushort* updated_residual [[buffer(5)]],
-    const constant float* eps [[buffer(6)]],
-    const constant int* has_pending [[buffer(7)]],
-    uint branch [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]
-) {
-    constexpr uint width = 2560u;
-    constexpr uint simdgroups = 20u;
-    threadgroup float partials[simdgroups];
-    threadgroup float inv_rms;
-    float sum_squares = 0.0f;
-    ushort kept[4];
-    const uint base = branch * width;
-    const uint first = tid * 4u;
-#pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-        const uint d = first + i;
-        ushort value = residual[base + d];
-        if (*has_pending != 0) {
-            const ushort update = hc_bf16(
-                hc_float(pending_output[d]) * hc_float(pending_injection[branch]));
-            value = hc_bf16(hc_float(value) + hc_float(update));
-        }
-        updated_residual[base + d] = value;
-        kept[i] = value;
-        const float source = hc_float(value);
-        volatile float square = source * source;
-        sum_squares += square;
-    }
-    sum_squares = simd_sum(sum_squares);
-    if (lane == 0u) partials[sg] = sum_squares;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        const float cross_simd = simd_sum(lane < simdgroups ? partials[lane] : 0.0f);
-        if (lane == 0u) {
-            volatile float mean_square = cross_simd * (1.0f / float(width));
-            volatile float stabilized_mean = mean_square + *eps;
-            inv_rms = metal::precise::rsqrt(stabilized_mean);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-#pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-        const uint index = base + first + i;
-        const float unit = hc_float(kept[i]) * inv_rms;
-        const float scale = 1.0f + hc_float(norm_weight[index]);
-        normalized[index] = hc_bf16(unit * scale);
-    }
-}
-
 inline float hc_f16(const device uchar* address) {
     const ushort bits = ushort(address[0]) | (ushort(address[1]) << 8);
     return float(as_type<half>(bits));
@@ -195,16 +137,18 @@ kernel void hc_epilogue(
     }
 #pragma unroll
     for (uint stream = 0; stream < 4; ++stream) result[stream] = simd_sum(result[stream]);
-    if (lane == 0) {
-        ushort total = 0u;
-        for (uint stream = 0; stream < 4; ++stream) {
-            const uint index = stream * 2560 + id;
-            const ushort projected = hc_bf16(result[stream]);
-            projected_up[index] = projected;
-            const ushort gate = hc_sigmoid(projected);
-            const ushort product = hc_bf16(hc_float(gate) * hc_float(normalized[index]));
-            total = hc_bf16(hc_float(total) + hc_float(product));
-        }
-        mixed[id] = hc_bf16(hc_float(total) * 0.25f);
+    uint product = 0u;
+    if (lane < 4) {
+        const uint index = lane * 2560 + id;
+        const ushort projected = hc_bf16(result[lane]);
+        projected_up[index] = projected;
+        product = uint(hc_bf16(hc_float(hc_sigmoid(projected)) * hc_float(normalized[index])));
     }
+    // Gather rounded products in converged lanes, retaining branch-ordered BF16 addition.
+    ushort total = 0u;
+    for (uint stream = 0; stream < 4; ++stream) {
+        const ushort term = ushort(simd_shuffle(product, stream));
+        total = hc_bf16(hc_float(total) + hc_float(term));
+    }
+    if (lane == 0) mixed[id] = hc_bf16(hc_float(total) * 0.25f);
 }

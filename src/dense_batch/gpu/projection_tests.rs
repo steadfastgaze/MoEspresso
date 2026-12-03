@@ -26,7 +26,7 @@ fn completed_quantized_projection_methods_preserve_rows_and_guards() -> Result<(
                             bytes.extend_from_slice(&[scale as u8; 32]);
                         }
                     }
-                    WeightFormat::Bf16 => unreachable!(),
+                    WeightFormat::Bf16 | WeightFormat::Gguf { .. } => unreachable!(),
                 }
             }
             let projection = DenseBatch::new(

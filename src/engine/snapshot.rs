@@ -28,6 +28,20 @@ pub use disk::{
 
 // Identifies the persisted state representation and supported numerical producer.
 const PRODUCER_VERSION: u32 = 4;
+// GGUF execution retains BF16 boundaries and KVarN state, with parallel raw
+// projections, F16 operand staging in grouped prefill and range-checked dense
+// half operands.
+const GGUF_PRODUCER_VERSION: u32 = 8;
+// Verified rows use narrow projection kernels and float gate arithmetic.
+pub(super) const SPECULATIVE_PRODUCER_VERSION: u32 = 9;
+
+pub(super) fn producer_version(gguf: bool) -> u32 {
+    if gguf {
+        GGUF_PRODUCER_VERSION
+    } else {
+        PRODUCER_VERSION
+    }
+}
 const VOCAB: usize = 248_320;
 
 struct SavedGdn {
@@ -196,6 +210,7 @@ impl SessionSnapshot {
     fn validate_metadata(
         &self,
         owner: &Rc<()>,
+        producer_version: u32,
         config: &QwenConfig,
         max_context: usize,
         prefill_capacity: usize,
@@ -205,7 +220,7 @@ impl SessionSnapshot {
             "snapshot belongs to another engine"
         );
         ensure!(
-            self.producer_version == PRODUCER_VERSION
+            self.producer_version == producer_version
                 && self.max_context == max_context
                 && self.eos_token_id == config.eos_token_id,
             "snapshot producer or engine geometry differs"
@@ -445,7 +460,7 @@ impl Engine {
         let snapshot = SessionSnapshot {
             owner: self.cache_identity.clone(),
             cache_origin: session.cache_origin.clone(),
-            producer_version: PRODUCER_VERSION,
+            producer_version: self.cache_producer_version,
             prefill_capacity: self.prefill_chunk_size(),
             max_context: self.max_context,
             eos_token_id: self.config.eos_token_id,
@@ -458,6 +473,7 @@ impl Engine {
         };
         snapshot.validate_metadata(
             &self.cache_identity,
+            self.cache_producer_version,
             &self.config,
             self.max_context,
             self.prefill_chunk_size(),
@@ -478,6 +494,7 @@ impl Engine {
     fn restore_inner(&self, snapshot: &SessionSnapshot) -> Result<Session> {
         snapshot.validate_metadata(
             &self.cache_identity,
+            self.cache_producer_version,
             &self.config,
             self.max_context,
             self.prefill_chunk_size(),
@@ -528,6 +545,8 @@ impl Engine {
             logits_device,
             last_logits_bf16,
             producer_spans: snapshot.producer_spans.clone(),
+            draft: None,
+            speculation: Default::default(),
         })
     }
 }
@@ -536,6 +555,12 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::routing::RoutingMode;
+
+    #[test]
+    fn native_and_gguf_producer_versions_are_distinct_and_stable() {
+        assert_eq!(producer_version(false), 4);
+        assert_eq!(producer_version(true), 8);
+    }
 
     fn fixture() -> (Rc<()>, QwenConfig, SessionSnapshot) {
         let owner = Rc::new(());
@@ -578,20 +603,20 @@ mod tests {
             snapshot.prefill_capacity = captured;
             for current in [512, 2048, 4096] {
                 snapshot
-                    .validate_metadata(&owner, &config, 16, current)
+                    .validate_metadata(&owner, PRODUCER_VERSION, &config, 16, current)
                     .unwrap();
             }
         }
         for invalid in [0, 513, 4097] {
             assert!(
                 snapshot
-                    .validate_metadata(&owner, &config, 16, invalid)
+                    .validate_metadata(&owner, PRODUCER_VERSION, &config, 16, invalid)
                     .is_err()
             );
             snapshot.prefill_capacity = invalid;
             assert!(
                 snapshot
-                    .validate_metadata(&owner, &config, 16, 512)
+                    .validate_metadata(&owner, PRODUCER_VERSION, &config, 16, 512)
                     .is_err()
             );
             snapshot.prefill_capacity = 512;
@@ -602,12 +627,12 @@ mod tests {
     fn metadata_rejects_another_engine_identity() {
         let (owner, config, snapshot) = fixture();
         snapshot
-            .validate_metadata(&owner, &config, 16, 512)
+            .validate_metadata(&owner, PRODUCER_VERSION, &config, 16, 512)
             .unwrap();
         let changed_identity = Rc::new(());
         assert!(
             snapshot
-                .validate_metadata(&changed_identity, &config, 16, 512)
+                .validate_metadata(&changed_identity, PRODUCER_VERSION, &config, 16, 512)
                 .is_err()
         );
     }
@@ -618,7 +643,7 @@ mod tests {
         let current_owner = Rc::new(());
         snapshot.owner = current_owner.clone();
         snapshot
-            .validate_metadata(&current_owner, &config, 16, 512)
+            .validate_metadata(&current_owner, PRODUCER_VERSION, &config, 16, 512)
             .unwrap();
         assert!(Rc::ptr_eq(&snapshot.cache_origin, &origin));
         assert!(!Rc::ptr_eq(&snapshot.cache_origin, &current_owner));
@@ -628,15 +653,38 @@ mod tests {
     fn metadata_rejects_other_numerical_producers() {
         let (owner, config, mut snapshot) = fixture();
         snapshot
-            .validate_metadata(&owner, &config, 16, 512)
+            .validate_metadata(&owner, PRODUCER_VERSION, &config, 16, 512)
             .unwrap();
         for producer in [0, 1, PRODUCER_VERSION - 1, PRODUCER_VERSION + 1] {
             snapshot.producer_version = producer;
             assert!(
                 snapshot
-                    .validate_metadata(&owner, &config, 16, 512)
+                    .validate_metadata(&owner, PRODUCER_VERSION, &config, 16, 512)
                     .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn metadata_rejects_native_gguf_producer_mismatch() {
+        let (owner, config, mut snapshot) = fixture();
+        for producer in [
+            PRODUCER_VERSION,
+            5,
+            6,
+            7,
+            0x5246_4c31,
+            GGUF_PRODUCER_VERSION,
+        ] {
+            snapshot.producer_version = producer;
+            for expected in [PRODUCER_VERSION, GGUF_PRODUCER_VERSION] {
+                assert_eq!(
+                    snapshot
+                        .validate_metadata(&owner, expected, &config, 16, 512)
+                        .is_ok(),
+                    producer == expected
+                );
+            }
         }
     }
 
@@ -644,26 +692,30 @@ mod tests {
     fn metadata_rejects_wrong_owner_frontier_and_provenance() {
         let (owner, config, mut snapshot) = fixture();
         snapshot
-            .validate_metadata(&owner, &config, 16, 512)
+            .validate_metadata(&owner, PRODUCER_VERSION, &config, 16, 512)
             .unwrap();
         assert!(snapshot.retained_capacity_bytes().unwrap() >= (VOCAB * 2) as u64);
         assert!(
             snapshot
-                .validate_metadata(&Rc::new(()), &config, 16, 512)
+                .validate_metadata(&Rc::new(()), PRODUCER_VERSION, &config, 16, 512)
                 .is_err()
         );
-        assert!(snapshot.validate_metadata(&owner, &config, 1, 512).is_err());
+        assert!(
+            snapshot
+                .validate_metadata(&owner, PRODUCER_VERSION, &config, 1, 512)
+                .is_err()
+        );
         snapshot.frontier = 0;
         assert!(
             snapshot
-                .validate_metadata(&owner, &config, 16, 512)
+                .validate_metadata(&owner, PRODUCER_VERSION, &config, 16, 512)
                 .is_err()
         );
         snapshot.frontier = 2;
         snapshot.consumed_tokens.pop();
         assert!(
             snapshot
-                .validate_metadata(&owner, &config, 16, 512)
+                .validate_metadata(&owner, PRODUCER_VERSION, &config, 16, 512)
                 .is_err()
         );
         snapshot.consumed_tokens.push(8);
@@ -673,7 +725,7 @@ mod tests {
         };
         assert!(
             snapshot
-                .validate_metadata(&owner, &config, 16, 512)
+                .validate_metadata(&owner, PRODUCER_VERSION, &config, 16, 512)
                 .is_err()
         );
     }
@@ -684,21 +736,21 @@ mod tests {
         snapshot.last_logits_bf16[0] = 0x7fc0;
         assert!(
             snapshot
-                .validate_metadata(&owner, &config, 16, 512)
+                .validate_metadata(&owner, PRODUCER_VERSION, &config, 16, 512)
                 .is_err()
         );
         snapshot.last_logits_bf16[0] = 0;
         snapshot.ple.context[1] = 9;
         assert!(
             snapshot
-                .validate_metadata(&owner, &config, 16, 512)
+                .validate_metadata(&owner, PRODUCER_VERSION, &config, 16, 512)
                 .is_err()
         );
         snapshot.ple.context[1] = 8;
         config.layers.push(MixerKind::Gdn);
         assert!(
             snapshot
-                .validate_metadata(&owner, &config, 16, 512)
+                .validate_metadata(&owner, PRODUCER_VERSION, &config, 16, 512)
                 .is_err()
         );
         snapshot.layers.push(SavedLayer::Qsa(SavedQsa {
@@ -716,7 +768,7 @@ mod tests {
         }));
         assert!(
             snapshot
-                .validate_metadata(&owner, &config, 16, 512)
+                .validate_metadata(&owner, PRODUCER_VERSION, &config, 16, 512)
                 .is_err()
         );
     }
@@ -737,6 +789,8 @@ mod tests {
             logits_device: metal.shared_buffer(VOCAB * 2).unwrap(),
             last_logits_bf16: OnceCell::new(),
             producer_spans: Vec::new(),
+            draft: None,
+            speculation: Default::default(),
         };
         let logits = vec![0; VOCAB];
         for (token, mode, next) in [
@@ -814,6 +868,8 @@ mod tests {
             logits_device,
             last_logits_bf16,
             producer_spans: snapshot.producer_spans.clone(),
+            draft: None,
+            speculation: Default::default(),
         };
         session.validate_committed().unwrap();
         session.valid = false;

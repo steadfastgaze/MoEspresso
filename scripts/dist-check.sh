@@ -40,7 +40,10 @@ for required in Cargo.toml Cargo.lock Makefile AGENTS.md README.md LICENSE-MIT L
 done
 
 mkdir "$distribution_work/source"
-tar -cf "$distribution_work/source.tar" -T "$distribution_work/members"
+COPYFILE_DISABLE=1 tar -cf "$distribution_work/source.tar" -T "$distribution_work/members"
+tar -tf "$distribution_work/source.tar" > "$distribution_work/archive-members"
+LC_ALL=C sort "$distribution_work/archive-members" > "$distribution_work/archive-members-sorted"
+cmp "$distribution_work/members" "$distribution_work/archive-members-sorted"
 tar -xf "$distribution_work/source.tar" -C "$distribution_work/source"
 for required in Cargo.lock LICENSE-MIT LICENSE-APACHE-2.0 THIRD-PARTY-NOTICES; do
     cmp "$repository_root/$required" "$distribution_work/source/$required"

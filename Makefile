@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help build check lint dead-code test test-model test-adaptive test-conversation test-oracles test-quality test-quality-long quality-record quality-record-long require-quality roadtest test-opencode dist-check require-metal
+.PHONY: help build check lint dead-code test test-model test-gguf-host test-gguf-kernels test-gguf-speculation test-adaptive test-conversation test-oracles test-quality test-quality-long quality-record quality-record-long require-quality roadtest test-opencode dist-check require-metal
 .NOTPARALLEL:
 
 help:
@@ -10,9 +10,12 @@ help:
 	  'make dead-code      Check compiler warnings on the library and executable' \
 	  'make test           Run the regular suite, including synthetic Metal tests' \
 	  'make test-model     Run selected real-package storage and recovery checks' \
+	  'make test-gguf-host Check GGUF inventory, bindings, storage and budgets on CPU' \
+	  'make test-gguf-kernels Compare GGUF kernels and pools with decoded real rows' \
+	  'make test-gguf-speculation Check verified rows and rollback on real GGUF weights' \
 	  'make test-adaptive  Check capacity changes, logits and cache ownership' \
 	  'make test-conversation Check conversation reuse through resizing and interleaving' \
-	  'make test-oracles   Compare sigmoid tables with supplied external oracles' \
+	  'make test-oracles   Compare sigmoid tables and GGUF rows with external oracles' \
 	  'make test-quality   Compare short whole-model logits and check answers/tools locally' \
 	  'make test-quality-long Compare optional 10K-token attention/cache boundary logits' \
 	  'make quality-record Record a short baseline from an explicitly selected good build' \
@@ -40,6 +43,44 @@ require-metal:
 test: require-metal
 	cargo test --locked --all-targets -- --test-threads=1
 
+test-gguf-host:
+	@test -n "$$MOESPRESSO_TEST_PACKAGE" || { printf '%s\n' 'MOESPRESSO_TEST_PACKAGE is required.' >&2; exit 1; }
+	sh scripts/test-ignored.sh lib package::gguf::tests::selected_external_gguf_has_bounded_valid_ranges
+	sh scripts/test-ignored.sh lib package::gguf::qwen::tests::selected_model_binds_all_parameters_without_requantization
+	sh scripts/test-ignored.sh lib package::gguf_storage_tests::selected_gguf_package_preserves_storage_tokenizer_ple_and_accounting
+	sh scripts/test-ignored.sh lib memory::tests::gguf_tests::selected_gguf_runtime_inventory_preserves_header_only_accounting
+	sh scripts/test-ignored.sh lib generation::tests::selected_gguf_controlled_growth_budget_preserves_capacity_ladder
+	sh scripts/test-ignored.sh lib dense_batch::half_control_tests::selected_real_gguf_additional_q8_half_bindings_are_packed_sources
+
+test-gguf-kernels: require-metal
+	@test -n "$$MOESPRESSO_TEST_PACKAGE" || { printf '%s\n' 'MOESPRESSO_TEST_PACKAGE is required; reserve exclusive GPU ownership.' >&2; exit 1; }
+	sh scripts/test-ignored.sh lib-release-live mlp_batch::gpu::gguf::tests::selected_gguf_prefill_matches_decoded_rows_across_residency
+	sh scripts/test-ignored.sh lib-release-live mlp_batch::gpu::gguf::tests::selected_gguf_tiled_prefill_matches_staged_fp64_across_residency
+	sh scripts/test-ignored.sh lib-release-live mlp_batch::gpu::gguf::tests::selected_gguf_tiled_union_fit_preserves_exact_residency
+	sh scripts/test-ignored.sh lib-release-live experts::gpu::gguf_pool_tests::selected_real_gguf_decode_matches_decoded_rows
+	sh scripts/test-ignored.sh lib-release-live experts::gpu::gguf_pool_tests::selected_real_gguf_pool_preserves_source_rows_and_residency_variants
+	sh scripts/test-ignored.sh lib-release-live experts::gguf::tests::fusion_tests::selected_real_packed_fused_gate_up_matches_decoded_f64
+	sh scripts/test-ignored.sh lib-release-live mlp::gpu::resident_router_tests::selected_gguf_joined_shared_expert_matches_separate_branch
+	sh scripts/test-ignored.sh lib-release-live dense_batch::gpu::half_control_tests::selected_real_gguf_half_control_matches_source_coefficients_and_fp64
+	sh scripts/test-ignored.sh lib-release-live dense_batch::gpu::hc_injection_tests::selected_real_gguf_hc_injection_matches_dense_shader_and_fp64
+	sh scripts/test-ignored.sh lib-release-live dense_batch::gpu::vector_staging_tests::selected_real_gguf_dense_vector_staging_matches_scalar_and_fp64
+	sh scripts/test-ignored.sh lib-release-live kquant::q8_row_tests::gpu::selected_real_gguf_q8_row_parallel_shared_and_index_match_plain_matvec_and_fp64
+	sh scripts/test-ignored.sh lib-release-live hc::gpu::gguf_up_tests::selected_real_gguf_f16_up_mix_matches_complete_separate_hc_bits
+	sh scripts/test-ignored.sh lib-release-live ple_batch::gpu::tests::selected_gguf_decode_batch_share_raw_ple_parameters
+	sh scripts/test-ignored.sh lib-release-live qsa_batch_projection::gpu::tests::selected_gguf_decode_batch_share_gamma_parameters
+	sh scripts/test-ignored.sh lib-release-live engine::failure_recovery_tests::gguf_failed_decode_clears_sticky_pool_status_before_retry_and_prefill
+
+test-gguf-speculation: require-metal
+	@test -n "$$MOESPRESSO_TEST_PACKAGE" || { printf '%s\n' 'MOESPRESSO_TEST_PACKAGE is required; reserve exclusive GPU ownership.' >&2; exit 1; }
+	sh scripts/test-ignored.sh lib-release-live engine::failure_recovery_tests::gguf_verified_rows_match_serial_decode_choices
+	sh scripts/test-ignored.sh lib-release-live engine::failure_recovery_tests::gguf_rejected_row_continues_like_serial_decode
+	sh scripts/test-ignored.sh lib-release-live engine::failure_recovery_tests::gguf_three_verified_rows_keep_two_like_serial_decode
+	sh scripts/test-ignored.sh lib-release-live engine::failure_recovery_tests::gguf_speculation_reserve_covers_its_allocations
+	sh scripts/test-ignored.sh lib-release-live engine::failure_recovery_tests::gguf_bounded_verified_rows_match_full_residency
+	sh scripts/test-ignored.sh lib-release-live engine::failure_recovery_tests::gguf_failed_bounded_verification_leaves_the_engine_usable
+	sh scripts/test-ignored.sh lib-release-live server::quality::gguf_verified_rows_stay_as_close_to_decode_as_prefill
+	sh scripts/test-ignored.sh lib-release-live server::quality::gguf_speculative_answers_and_tools
+
 test-model: require-metal
 	@test -n "$$MOESPRESSO_TEST_PACKAGE" || { printf '%s\n' 'MOESPRESSO_TEST_PACKAGE is required; reserve exclusive GPU ownership.' >&2; exit 1; }
 	sh scripts/test-ignored.sh lib package::reader_tests::package_iq3_and_iq2_rows_match_allocating_reader
@@ -55,6 +96,7 @@ test-model: require-metal
 	sh scripts/test-ignored.sh lib-release engine::failure_recovery_tests::explicit_4096_command_failure_preserves_prior_conversation
 	sh scripts/test-ignored.sh lib engine::snapshot::disk::tests::wide_prefill_memory_disk_roundtrip_and_cross_width_reuse
 	sh scripts/test-ignored.sh lib-release engine::snapshot::disk::tests::explicit_4096_prefill_memory_disk_roundtrip_and_cross_width_reuse
+	sh scripts/test-ignored.sh lib-release-live mlp::gpu::resident_router_tests::selected_full_resident_mlp_matches_hint_path
 
 test-adaptive: require-metal
 	@test -n "$$MOESPRESSO_TEST_PACKAGE" || { printf '%s\n' 'MOESPRESSO_TEST_PACKAGE is required; reserve exclusive GPU ownership.' >&2; exit 1; }
@@ -83,8 +125,12 @@ test-conversation: require-metal
 test-oracles: require-metal
 	@test -n "$$MLP_SIGMOID_BF16_ORACLE" || { printf '%s\n' 'MLP_SIGMOID_BF16_ORACLE is required.' >&2; exit 1; }
 	@test -n "$$IQK_SIGMOID_ORACLE" || { printf '%s\n' 'IQK_SIGMOID_ORACLE is required.' >&2; exit 1; }
+	@test -n "$$MOESPRESSO_GGML_ORACLE" || { printf '%s\n' 'MOESPRESSO_GGML_ORACLE is required.' >&2; exit 1; }
+	@test -n "$$MOESPRESSO_TEST_PACKAGE" || { printf '%s\n' 'MOESPRESSO_TEST_PACKAGE is required; select a GGUF file.' >&2; exit 1; }
 	sh scripts/test-ignored.sh lib mlp::tests::stable_sigmoid_matches_external_bf16_table
 	sh scripts/test-ignored.sh lib experts::tests::sigmoid_matches_external_fp16_oracle
+	sh scripts/test-ignored.sh lib ggml::tests::selected_rows_match_external_gguf_oracle
+	sh scripts/test-ignored.sh lib-release-live ggml::metal::tests::gpu::selected_real_packed_metal_matches_independent_ggml_f64
 
 require-quality: require-metal
 	@test -n "$$MOESPRESSO_TEST_PACKAGE" || { printf '%s\n' 'MOESPRESSO_TEST_PACKAGE is required; reserve exclusive GPU ownership.' >&2; exit 1; }

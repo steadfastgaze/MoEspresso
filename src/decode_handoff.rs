@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 pub(crate) const REQUESTED_BYTES: usize = 22 * 4 + 4;
 
+/// Three verified rows of ten routes, then the device status word.
+const VERIFY_WORDS: usize = 31;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SelectedRoutes {
     pub(crate) ids: [u32; 10],
@@ -46,6 +49,23 @@ fn parse(bytes: &[u8; 88]) -> Result<SelectedRoutes> {
     })
 }
 
+fn parse_verified(words: &[u32], pairs: usize) -> Result<Vec<u32>> {
+    ensure!(
+        words[30] == 0,
+        "device execution produced nonfinite values before expert demand"
+    );
+    let ids = words[..pairs].to_vec();
+    for row in ids.chunks(10) {
+        for (i, &id) in row.iter().enumerate() {
+            ensure!(
+                id < 512 && !row[..i].contains(&id),
+                "invalid or repeated selected expert"
+            );
+        }
+    }
+    Ok(ids)
+}
+
 pub(crate) struct PendingDemand {
     pub(crate) ready: EventPoint,
     pub(crate) publication: EventPoint,
@@ -59,6 +79,16 @@ pub(crate) struct DecodeHandoff {
     flag: Buffer,
     export: Pipeline,
     pending: Option<PendingDemand>,
+    verify: Option<VerifyDemand>,
+}
+
+/// Routes and slot map of one verified round, served like a decode token.
+struct VerifyDemand {
+    mailbox: Buffer,
+    slots: Buffer,
+    export: Pipeline,
+    /// Epoch and route count of an exported round awaiting its service.
+    exported: Option<(u64, usize)>,
 }
 
 impl DecodeHandoff {
@@ -81,7 +111,28 @@ impl DecodeHandoff {
                 "export_decode_routes",
             )?,
             pending: None,
+            verify: None,
         })
+    }
+
+    /// Allocate the verified-round mailbox before a request needs it.
+    pub(crate) fn prepare_verify(&mut self, metal: &Metal) -> Result<()> {
+        if self.verify.is_none() {
+            self.verify = Some(VerifyDemand {
+                mailbox: metal.shared_buffer(VERIFY_WORDS * 4)?,
+                slots: metal.shared_buffer(512 * 4)?,
+                export: metal.compile_msl_strict(
+                    include_str!("../kernels/metal/decode_handoff.metal"),
+                    "export_verify_routes",
+                )?,
+                exported: None,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn serves_verification(&self) -> bool {
+        self.verify.is_some()
     }
     pub(crate) fn begin(&mut self, stream: &mut Stream) -> Result<()> {
         if let Some(pending) = &self.pending {
@@ -105,6 +156,9 @@ impl DecodeHandoff {
         stream.register_publication(&pending.publication)?;
         self.pending = Some(pending);
         self.epoch = epoch;
+        if let Some(verify) = &mut self.verify {
+            verify.exported = None;
+        }
         Ok(())
     }
     pub(crate) fn pending(&self) -> Result<&PendingDemand> {
@@ -124,6 +178,10 @@ impl DecodeHandoff {
         // access rejects both encoded and submitted users of these buffers.
         self.flag.read_bytes(0, &mut [])?;
         self.mailbox.read_bytes(0, &mut [])?;
+        if let Some(verify) = &self.verify {
+            verify.mailbox.read_bytes(0, &mut [])?;
+            verify.slots.read_bytes(0, &mut [])?;
+        }
         Ok(())
     }
     pub(crate) fn encode_export(
@@ -144,7 +202,107 @@ impl DecodeHandoff {
         batch.signal_event(&self.pending()?.ready);
         Ok(())
     }
-    pub(crate) fn read(&self) -> Result<SelectedRoutes> {
+    /// Copy the first `pairs` verified routes and the device status for the
+    /// owner, then signal readiness.
+    pub(crate) fn encode_verify_export(
+        &mut self,
+        batch: &mut Batch,
+        ids: &Buffer,
+        pairs: usize,
+        status: &Buffer,
+    ) -> Result<()> {
+        ensure!(
+            [20, 30].contains(&pairs),
+            "verification exports two or three rows"
+        );
+        let ready = &self
+            .pending
+            .as_ref()
+            .context("no pending expert demand")?
+            .ready;
+        let verify = self
+            .verify
+            .as_mut()
+            .context("verification mailbox is absent")?;
+        let buffers = [ids, status, &verify.mailbox].map(|buffer| Binding { buffer, offset: 0 });
+        // SAFETY: The selector writes at least `pairs` ids, and the mailbox,
+        // written once per epoch, holds 30 routes and the status word.
+        unsafe {
+            batch.dispatch_1d_with_inline(
+                &verify.export,
+                &buffers,
+                &[&(pairs as u32).to_le_bytes()],
+                1,
+                1,
+            )?;
+        }
+        batch.signal_event(ready);
+        verify.exported = Some((self.epoch, pairs));
+        Ok(())
+    }
+
+    /// Slot of every source, as published for the current verified round.
+    pub(crate) fn verify_slots(&self) -> Result<&Buffer> {
+        Ok(&self
+            .verify
+            .as_ref()
+            .context("verification mailbox is absent")?
+            .slots)
+    }
+
+    /// Routes of the verified round awaiting service on this pool, if any.
+    /// A failed stream releases its gate unserved, which leaves no demand.
+    pub(crate) fn read_verify(&self) -> Result<Option<Vec<u32>>> {
+        let Some((epoch, pairs)) = self.verify.as_ref().and_then(|verify| verify.exported) else {
+            return Ok(None);
+        };
+        ensure!(
+            epoch == self.epoch,
+            "verified expert demand belongs to an earlier epoch"
+        );
+        if self.pending()?.publication.reached() {
+            return Ok(None);
+        }
+        self.wait_ready()?;
+        let mut bytes = [0; VERIFY_WORDS * 4];
+        let verify = self
+            .verify
+            .as_ref()
+            .context("verification mailbox is absent")?;
+        // SAFETY: The export is this mailbox's only writer in the current
+        // epoch. Later status updates use a separate device allocation.
+        unsafe {
+            verify
+                .mailbox
+                .read_after_event(&self.pending()?.ready, &mut bytes)?;
+        }
+        let words: Vec<u32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect();
+        parse_verified(&words, pairs).map(Some)
+    }
+
+    /// Publish the slot map with the expert rows it addresses.
+    pub(crate) fn publish_verify(&mut self, slots: &[u32; 512]) -> Result<()> {
+        let point = &self.pending()?.publication;
+        let verify = self
+            .verify
+            .as_ref()
+            .context("verification mailbox is absent")?;
+        let bytes: Vec<u8> = slots.iter().flat_map(|slot| slot.to_le_bytes()).collect();
+        // SAFETY: The owning stream gates every slot map reader on this point.
+        unsafe { PublicationLease::new(&verify.slots, point)? }.write(&bytes)?;
+        self.verify
+            .as_mut()
+            .context("verification mailbox is absent")?
+            .exported = None;
+        self.publish()
+    }
+
+    fn wait_ready(&self) -> Result<()> {
         let ready = &self.pending()?.ready;
         let deadline = Instant::now() + Duration::from_secs(10);
         while !ready.reached() {
@@ -154,6 +312,12 @@ impl DecodeHandoff {
             );
             std::thread::yield_now();
         }
+        Ok(())
+    }
+
+    pub(crate) fn read(&self) -> Result<SelectedRoutes> {
+        self.wait_ready()?;
+        let ready = &self.pending()?.ready;
         let mut bytes = [0; 88];
         // SAFETY: The export is this mailbox's only writer in the current
         // epoch. Later status updates use a separate device allocation.
@@ -311,6 +475,97 @@ mod tests {
         assert!(handoff.pending()?.publication.reached());
         Ok(())
     }
+
+    fn verified_ids() -> Vec<u32> {
+        (0..30u32)
+            .map(|pair| 100 + pair % 10 * 7 + pair / 10)
+            .collect()
+    }
+
+    fn shared_words(metal: &Metal, words: &[u32]) -> Result<Buffer> {
+        let buffer = metal.shared_buffer(words.len() * 4)?;
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        buffer.write_bytes(0, &bytes)?;
+        Ok(buffer)
+    }
+
+    #[test]
+    fn verified_round_exports_routes_and_opens_readers_once_served() -> Result<()> {
+        let metal = Metal::new()?;
+        let mut handoff = DecodeHandoff::new(&metal)?;
+        handoff.prepare_verify(&metal)?;
+        let ids = shared_words(&metal, &verified_ids())?;
+        let status = shared_words(&metal, &[0])?;
+        let observed = shared_words(&metal, &[0, 0])?;
+        let observe = metal.compile_msl(
+            "#include <metal_stdlib>\nusing namespace metal; kernel void observe(device const uint* flag [[buffer(0)]], device const uint* slots [[buffer(1)]], device uint* out [[buffer(2)]], uint i [[thread_position_in_grid]]) { if (i == 0) { out[0] = flag[0]; out[1] = slots[129]; } }",
+            "observe",
+        )?;
+        {
+            let mut stream = metal.stream()?;
+            handoff.begin(&mut stream)?;
+            handoff.encode_verify_export(stream.batch()?, &ids, 30, &status)?;
+            stream.wait_for_publication(&handoff.pending()?.publication)?;
+            let bindings = [handoff.flag(), handoff.verify_slots()?, &observed]
+                .map(|buffer| Binding { buffer, offset: 0 });
+            // SAFETY: One thread reads one word of each input and writes two.
+            unsafe { stream.batch()?.dispatch_1d(&observe, &bindings, 1, 1)? };
+            stream.flush()?;
+            assert_eq!(handoff.read_verify()?, Some(verified_ids()));
+            let mut slots = [512; 512];
+            slots[129] = 5;
+            handoff.publish_verify(&slots)?;
+            stream.wait()?;
+        }
+        let mut words = [0; 8];
+        observed.read_bytes(0, &mut words)?;
+        assert_eq!(words, [1, 0, 0, 0, 5, 0, 0, 0]);
+        assert_eq!(handoff.read_verify()?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_verified_round_leaves_no_demand_to_serve() -> Result<()> {
+        let metal = Metal::new()?;
+        let mut handoff = DecodeHandoff::new(&metal)?;
+        handoff.prepare_verify(&metal)?;
+        let ids = shared_words(&metal, &verified_ids())?;
+        let status = shared_words(&metal, &[0])?;
+        {
+            let mut stream = metal.stream()?;
+            handoff.begin(&mut stream)?;
+            handoff.encode_verify_export(stream.batch()?, &ids, 20, &status)?;
+            stream.wait_for_publication(&handoff.pending()?.publication)?;
+            stream.flush()?;
+        }
+        // An ungated round never begins this pool's next epoch.
+        assert_eq!(handoff.read_verify()?, None);
+        let mut stream = metal.stream()?;
+        handoff.begin(&mut stream)?;
+        assert_eq!(handoff.read_verify()?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_routes_reject_failed_rows_and_repeats_within_a_row() {
+        let mut words = verified_ids();
+        words.push(0);
+        assert_eq!(parse_verified(&words, 30).ok(), Some(verified_ids()));
+        // Rows may share experts, but no row may repeat one.
+        let mut shared = words.clone();
+        shared[10] = shared[0];
+        assert!(parse_verified(&shared, 30).is_ok());
+        for (index, value) in [(1, 100), (12, 512), (30, 1)] {
+            let mut bad = words.clone();
+            bad[index] = value;
+            assert!(parse_verified(&bad, 30).is_err());
+        }
+        assert_eq!(
+            parse_verified(&words, 20).ok(),
+            Some(verified_ids()[..20].to_vec())
+        );
+    }
+
     #[test]
     fn rejects_malformed_routes_before_any_expert_address() {
         let mut words = [0u32; 22];

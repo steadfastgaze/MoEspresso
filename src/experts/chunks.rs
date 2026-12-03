@@ -11,7 +11,7 @@ pub(super) const MAX_BOUNDED_SLOTS: usize = 511;
 // smaller growth requests still fail before exceeding the fixed segment limit.
 pub(super) const MAX_CHUNKS: usize = 2 * 512usize.div_ceil(16);
 
-fn release_prefix(capacity: usize, target: usize) -> Result<()> {
+pub(super) fn release_prefix(capacity: usize, target: usize) -> Result<()> {
     ensure!(
         target > 0 && target.is_multiple_of(CHUNK_SLOTS) && target < capacity,
         "expert release target must be a smaller positive whole-chunk prefix"
@@ -19,7 +19,7 @@ fn release_prefix(capacity: usize, target: usize) -> Result<()> {
     Ok(())
 }
 
-fn growth_target(capacity: usize, target: usize) -> Result<()> {
+pub(super) fn growth_target(capacity: usize, target: usize) -> Result<()> {
     ensure!(
         target > capacity && target <= MAX_BOUNDED_SLOTS,
         "expert growth target must be a larger bounded capacity below 512"
@@ -27,7 +27,7 @@ fn growth_target(capacity: usize, target: usize) -> Result<()> {
     Ok(())
 }
 
-fn growth_ranges(capacity: usize, target: usize) -> impl Iterator<Item = Range<usize>> {
+pub(super) fn growth_ranges(capacity: usize, target: usize) -> impl Iterator<Item = Range<usize>> {
     let mut start = capacity;
     std::iter::from_fn(move || {
         if start >= target {

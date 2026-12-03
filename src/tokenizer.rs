@@ -147,10 +147,10 @@ fn template_json(value: minijinja::Value) -> std::result::Result<String, Error> 
 
 impl TextTokenizer {
     pub fn load(package: &Package) -> Result<Self> {
-        let tokenizer_bytes = std::fs::read(package.tokenizer_file("tokenizer.json")?)?;
+        let tokenizer_bytes = package.tokenizer_bytes("tokenizer.json")?;
         let tokenizer = Tokenizer::from_bytes(&tokenizer_bytes)
             .map_err(|err| anyhow!("load package tokenizer: {err}"))?;
-        let generation_bytes = std::fs::read(package.tokenizer_file("generation_config.json")?)?;
+        let generation_bytes = package.tokenizer_bytes("generation_config.json")?;
         let generation: Value = serde_json::from_slice(&generation_bytes)?;
         let declared = &generation["eos_token_id"];
         let values = declared
@@ -172,7 +172,7 @@ impl TextTokenizer {
                     .all(|&id| (id as usize) < tokenizer.get_vocab_size(true)),
             "invalid generation stop token inventory"
         );
-        let template_bytes = std::fs::read(package.tokenizer_file("chat_template.jinja")?)?;
+        let template_bytes = package.tokenizer_bytes("chat_template.jinja")?;
         let mut assets = Sha256::new();
         hash_asset(&mut assets, "tokenizer.json", &tokenizer_bytes)?;
         hash_asset(&mut assets, "generation_config.json", &generation_bytes)?;

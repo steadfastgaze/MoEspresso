@@ -32,6 +32,9 @@ impl ExpertHotlist {
 
 impl Package {
     pub fn expert_hotlist(&self) -> Result<Option<ExpertHotlist>> {
+        if self.gguf_model().is_some() {
+            return Ok(None);
+        }
         let path = self.root.join("expert_hotlist.json");
         let file = match std::fs::File::open(path) {
             Ok(file) => file,
@@ -138,6 +141,7 @@ mod tests {
                 architecture: Value::Null,
                 tokenizer: Value::Null,
                 ple_provider: None,
+                gguf: None,
             })
         }
     }

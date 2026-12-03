@@ -1,44 +1,49 @@
 //! Ordered expert-row consumption with a bounded concurrent read-ahead window.
 
 use super::{
-    ExpertLayer, PREFILL_READ_ROWS, PREFILL_READ_STACK_BYTES, PREFILL_READ_WORKERS, read_expert_row,
+    ExpertLayer, ExpertSource, PREFILL_READ_ROWS, PREFILL_READ_STACK_BYTES, PREFILL_READ_WORKERS,
 };
 use anyhow::{Context, Result, ensure};
 use std::cell::{RefCell, RefMut};
 use std::collections::VecDeque;
-use std::fs::File;
+use std::ops::Range;
 use std::rc::Rc;
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
 #[derive(Clone)]
 struct ReadSource {
-    file: Arc<File>,
+    source: ExpertSource,
     experts: usize,
     row_bytes: usize,
-    data_start: u64,
 }
 
 impl From<&ExpertLayer> for ReadSource {
     fn from(layer: &ExpertLayer) -> Self {
         Self {
-            file: layer.file.clone(),
+            source: layer.source.clone(),
             experts: layer.num_experts,
             row_bytes: layer.row_bytes,
-            data_start: layer.data_start,
         }
     }
 }
 
 impl ReadSource {
     fn read(&self, expert: u32, row: &mut [u8]) -> Result<()> {
-        read_expert_row(
-            &self.file,
+        self.source
+            .read_into(self.experts, self.row_bytes, expert as usize, row)
+    }
+
+    fn read_range(&self, expert: u32, range: Range<usize>, row: &mut [u8]) -> Result<()> {
+        let bytes = row
+            .get_mut(range.clone())
+            .context("expert row range exceeds staging")?;
+        self.source.read_range_into(
             self.experts,
             self.row_bytes,
-            self.data_start,
             expert as usize,
-            row,
+            range.start,
+            bytes,
         )
     }
 }
@@ -46,6 +51,8 @@ impl ReadSource {
 struct ReadJob {
     source: ReadSource,
     expert: u32,
+    /// Bytes of the row this job reads, at the same offsets in `row`.
+    range: Range<usize>,
     row: Box<[u8]>,
     #[cfg(test)]
     fault: Option<TestFault>,
@@ -93,20 +100,25 @@ struct ReadAhead {
 fn worker_loop(jobs: mpsc::Receiver<ReadJob>, replies: mpsc::Sender<ReadReply>) {
     while let Ok(mut job) = jobs.recv() {
         #[cfg(test)]
+        let mut injected_eof = false;
+        #[cfg(test)]
         if let Some(fault) = job.fault.take() {
             match fault {
                 TestFault::Panic => panic!("injected prefill reader panic"),
                 TestFault::Disconnect => break,
-                TestFault::Eof => job.source.data_start = job.source.file.metadata().unwrap().len(),
+                TestFault::Eof => injected_eof = true,
                 TestFault::Pause { started, release } => {
                     let _ = started.send(());
                     let _ = release.recv();
                 }
             }
         }
-        let result = match job.row.get_mut(..job.source.row_bytes) {
-            Some(row) => job.source.read(job.expert, row),
-            None => Err(anyhow::anyhow!("prefill worker row exceeds staging")),
+        let result = job.source.read_range(job.expert, job.range, &mut job.row);
+        #[cfg(test)]
+        let result = if injected_eof {
+            Err(anyhow::anyhow!("injected prefill reader EOF"))
+        } else {
+            result
         };
         if replies
             .send(ReadReply {
@@ -201,6 +213,11 @@ impl ReadAhead {
     }
 
     fn start(&mut self, source: ReadSource, expert: u32) -> Result<()> {
+        let range = 0..source.row_bytes;
+        self.start_range(source, expert, range)
+    }
+
+    fn start_range(&mut self, source: ReadSource, expert: u32, range: Range<usize>) -> Result<()> {
         ensure!(self.available(), "prefill reader is disabled");
         let row = self
             .spare
@@ -209,6 +226,7 @@ impl ReadAhead {
         let job = ReadJob {
             source,
             expert,
+            range,
             row,
             #[cfg(test)]
             fault: self.next_fault.take(),
@@ -286,6 +304,42 @@ impl ReadAhead {
                 }
             }
         }
+    }
+
+    /// Read one row with every worker and the owner sharing its byte ranges,
+    /// because a single cached or SSD read does not reach the bandwidth of
+    /// several concurrent ones. All submitted ranges complete before this
+    /// returns.
+    fn read_split(&mut self, source: &ReadSource, expert: u32, row: &mut [u8]) -> Result<()> {
+        ensure!(
+            self.pending.is_empty(),
+            "split read requires an idle prefill reader"
+        );
+        let pieces = self.workers.len() + 1;
+        let ranges: Vec<_> = (0..pieces)
+            .map(|piece| row.len() * piece / pieces..row.len() * (piece + 1) / pieces)
+            .collect();
+        for range in &ranges[1..] {
+            if let Err(error) = self.start_range(source.clone(), expert, range.clone()) {
+                self.drain();
+                return Err(error);
+            }
+        }
+        let mut result = source.read_range(expert, ranges[0].clone(), row);
+        for range in &ranges[1..] {
+            match self.complete(expert) {
+                Ok(staged) => {
+                    row[range.clone()].copy_from_slice(&staged[range.clone()]);
+                    self.spare.push(staged);
+                }
+                Err(error) => {
+                    if result.is_ok() {
+                        result = Err(error);
+                    }
+                }
+            }
+        }
+        result
     }
 
     fn drain(&mut self) {
@@ -384,6 +438,37 @@ impl ExpertRowWorkspace {
             bytes <= storage.current.len(),
             "expert row exceeds owner workspace"
         );
+        Ok(RefMut::map(storage, |storage| {
+            &mut storage.current[..bytes]
+        }))
+    }
+
+    /// Read one expert row into the owner row, split across the read-ahead
+    /// workers when they are available.
+    pub(crate) fn read_row(&self, layer: &ExpertLayer, expert: u32) -> Result<RefMut<'_, [u8]>> {
+        let mut storage = self
+            .0
+            .try_borrow_mut()
+            .context("expert row workspace is already borrowed")?;
+        let bytes = layer.row_bytes;
+        ensure!(
+            bytes <= storage.current.len(),
+            "expert row exceeds owner workspace"
+        );
+        let owner = &mut *storage;
+        #[cfg(test)]
+        let pipeline = owner.pipeline;
+        #[cfg(not(test))]
+        let pipeline = true;
+        let row = &mut owner.current[..bytes];
+        match owner
+            .reader
+            .as_mut()
+            .filter(|reader| pipeline && reader.available())
+        {
+            Some(reader) => reader.read_split(&ReadSource::from(layer), expert, row)?,
+            None => layer.read_row_into(expert as usize, row)?,
+        }
         Ok(RefMut::map(storage, |storage| {
             &mut storage.current[..bytes]
         }))

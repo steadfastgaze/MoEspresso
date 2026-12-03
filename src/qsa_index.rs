@@ -76,7 +76,8 @@ fn chunk_rows(frontier: u64, raw_words: usize, query_words: usize, limit: u64) -
     ensure!(
         (2..=crate::prefill_capacity::MAX_ROWS).contains(&rows)
             && query_words == rows * QUERY_WORDS,
-        "QSA index chunk requires 2 through 4096 complete query/key rows"
+        "QSA index chunk requires 2 through {} complete query/key rows",
+        crate::prefill_capacity::MAX_ROWS
     );
     ensure!(
         frontier
@@ -196,8 +197,10 @@ mod gpu {
     use crate::device_status::DeviceStatus;
     use crate::metal::{Batch, Binding, Buffer, Metal, Pipeline};
     use crate::model::{MixerKind, QwenConfig};
-    use crate::package::{Package, WeightFormat};
+    use crate::package::Package;
+    use crate::package::gguf::qwen::Semantics;
     use crate::qsa_projection::QsaRope;
+    use crate::qsa_projection::norm_source;
     use anyhow::Context;
 
     const SOURCE: &str = include_str!("../kernels/metal/qsa_index.metal");
@@ -209,6 +212,7 @@ mod gpu {
         compress: Pipeline,
         compress_chunk: Pipeline,
         pending_tail: Pipeline,
+        copy_rows: Pipeline,
         score: Pipeline,
         score_mm: Pipeline,
         select: Pipeline,
@@ -218,20 +222,21 @@ mod gpu {
     }
 
     impl DeviceIndexKernels {
-        fn new(metal: &Metal) -> Result<Self> {
+        fn new(metal: &Metal, gamma: bool) -> Result<Self> {
+            let source = norm_source(DEVICE_SOURCE, gamma);
             Ok(Self {
-                copy: metal.compile_msl_strict(DEVICE_SOURCE, "qsa_device_copy")?,
-                pending: metal.compile_msl_strict(DEVICE_SOURCE, "qsa_device_pending")?,
-                compress: metal.compile_msl_strict(DEVICE_SOURCE, "qsa_device_compress")?,
-                compress_chunk: metal
-                    .compile_msl_strict(DEVICE_SOURCE, "qsa_device_compress_chunk")?,
-                pending_tail: metal.compile_msl_strict(DEVICE_SOURCE, "qsa_device_pending_tail")?,
-                score: metal.compile_msl_strict(DEVICE_SOURCE, "qsa_device_score")?,
-                score_mm: metal.compile_msl_strict(DEVICE_SOURCE, "qsa_device_score_mm")?,
-                select: metal.compile_msl_strict(DEVICE_SOURCE, "qsa_device_select")?,
-                select_tile: metal.compile_msl_strict(DEVICE_SOURCE, "qsa_device_select_tile")?,
-                expand: metal.compile_msl_strict(DEVICE_SOURCE, "qsa_device_expand")?,
-                expand_tile: metal.compile_msl_strict(DEVICE_SOURCE, "qsa_device_expand_tile")?,
+                copy: metal.compile_msl_strict(&source, "qsa_device_copy")?,
+                pending: metal.compile_msl_strict(&source, "qsa_device_pending")?,
+                compress: metal.compile_msl_strict(&source, "qsa_device_compress")?,
+                compress_chunk: metal.compile_msl_strict(&source, "qsa_device_compress_chunk")?,
+                pending_tail: metal.compile_msl_strict(&source, "qsa_device_pending_tail")?,
+                copy_rows: metal.compile_msl_strict(&source, "qsa_device_copy_rows")?,
+                score: metal.compile_msl_strict(&source, "qsa_device_score")?,
+                score_mm: metal.compile_msl_strict(&source, "qsa_device_score_mm")?,
+                select: metal.compile_msl_strict(&source, "qsa_device_select")?,
+                select_tile: metal.compile_msl_strict(&source, "qsa_device_select_tile")?,
+                expand: metal.compile_msl_strict(&source, "qsa_device_expand")?,
+                expand_tile: metal.compile_msl_strict(&source, "qsa_device_expand_tile")?,
             })
         }
     }
@@ -289,6 +294,13 @@ mod gpu {
         pending: Buffer,
         pending_frontier: Option<u64>,
         pending_status: Option<Buffer>,
+        rollback: Option<IndexRollback>,
+    }
+
+    /// The open group before verification and the raw rows verification adds.
+    struct IndexRollback {
+        pending: Vec<u8>,
+        rows: Buffer,
     }
 
     pub struct DeviceQsaSelection {
@@ -364,6 +376,7 @@ mod gpu {
         metal: Metal,
         rope: QsaRope,
         norm: Buffer,
+        norm_gamma: bool,
         compress: Pipeline,
         score: Pipeline,
         factors: Pipeline,
@@ -392,27 +405,15 @@ mod gpu {
         pub fn new(metal: &Metal, package: &Package, layer: usize) -> Result<Self> {
             let config = QwenConfig::from_package(package)?;
             ensure!(
-                config.layers.get(layer) == Some(&MixerKind::Qsa),
+                layer == config.layers.len() || config.layers.get(layer) == Some(&MixerKind::Qsa),
                 "QSA index requires a declared QSA layer"
             );
             let weight = package
                 .direct_weight(&format!("layers.{layer}.mixer.module.indexer.k_layernorm"))?;
-            ensure!(
-                weight.format == WeightFormat::Bf16
-                    && weight.shape == [INDEX_WIDTH]
-                    && weight.bytes.len() == INDEX_WIDTH * 2,
-                "QSA index norm has incompatible geometry"
-            );
-            ensure!(
-                weight
-                    .bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .all(|w| bf16::from_bits(u16::from_le_bytes(*w)).is_finite()),
-                "QSA index norm contains nonfinite values"
-            );
-            let compress = metal.compile_msl_strict(SOURCE, "qsa_index_compress")?;
+            let norm = weight.small_parameter(&[INDEX_WIDTH], Semantics::Gamma)?;
+            let (norm_bytes, norm_gamma) = (norm.bytes, norm.f32);
+            let source = norm_source(SOURCE, norm_gamma);
+            let compress = metal.compile_msl_strict(&source, "qsa_index_compress")?;
             let score = metal.compile_msl_strict(SOURCE, "qsa_index_scores")?;
             ensure!(
                 compress.max_threads_per_threadgroup() >= 32
@@ -422,7 +423,8 @@ mod gpu {
             Ok(Self {
                 metal: metal.clone(),
                 rope: QsaRope::new(metal)?,
-                norm: upload(metal, &weight.bytes)?,
+                norm: upload(metal, &norm_bytes)?,
+                norm_gamma,
                 compress,
                 score,
                 factors: metal.compile_msl_strict(
@@ -910,7 +912,7 @@ mod gpu {
                 "QSA device index projection geometry differs"
             );
             if self.device.is_none() {
-                self.device = Some(DeviceIndexKernels::new(&self.metal)?);
+                self.device = Some(DeviceIndexKernels::new(&self.metal, self.norm_gamma)?);
             }
             let kernels = self
                 .device
@@ -1077,6 +1079,9 @@ mod gpu {
             status: &DeviceStatus,
         ) -> Result<DeviceQsaChunkSelection> {
             let frontier = state.frontier()?;
+            if status.verifier() {
+                state.save_open_group(&self.metal)?;
+            }
             ensure!(
                 (1..=scratch.capacity).contains(&rows)
                     && state.max_positions <= self.max_positions
@@ -1098,7 +1103,7 @@ mod gpu {
                 "QSA score workspace context differs"
             );
             if self.device.is_none() {
-                self.device = Some(DeviceIndexKernels::new(&self.metal)?);
+                self.device = Some(DeviceIndexKernels::new(&self.metal, self.norm_gamma)?);
             }
             let kernels = self
                 .device
@@ -1367,6 +1372,24 @@ mod gpu {
                     batch.dispatch_1d(&kernels.expand_tile, &bindings, tile_rows * 256, 256)?
                 };
             }
+            if status.verifier() {
+                // Rewinding needs the open group as it stood before this chunk
+                // and the new raw rows, whichever slots the chunk overwrote.
+                let saved = state
+                    .rollback
+                    .as_ref()
+                    .context("QSA index has no saved rows")?;
+                let bindings = [raw, &saved.rows].map(|buffer| Binding { buffer, offset: 0 });
+                // SAFETY: Each thread copies one owned word of the active rows.
+                unsafe {
+                    batch.dispatch_1d(
+                        &kernels.copy_rows,
+                        &bindings,
+                        rows * INDEX_WIDTH,
+                        INDEX_WIDTH,
+                    )?;
+                }
+            }
             state.pending_frontier = Some(next);
             state.pending_status = Some(flag.clone());
             Ok(DeviceQsaChunkSelection {
@@ -1442,6 +1465,7 @@ mod gpu {
                 pending: pending_buffer,
                 pending_frontier: None,
                 pending_status: None,
+                rollback: None,
             })
         }
 
@@ -1492,6 +1516,7 @@ mod gpu {
                 pending,
                 pending_frontier: None,
                 pending_status: None,
+                rollback: None,
             })
         }
 
@@ -1519,6 +1544,61 @@ mod gpu {
                 read(&self.compressed, compressed_bytes)?,
                 read(&self.pending, pending_bytes)?,
             )
+        }
+
+        /// Copy the open group before a verification chunk overwrites it.
+        pub(crate) fn save_open_group(&mut self, metal: &Metal) -> Result<()> {
+            let saved = match self.rollback.take() {
+                Some(saved) => saved,
+                None => IndexRollback {
+                    pending: vec![0; COMPRESS_RATIO * INDEX_WIDTH * 2],
+                    rows: metal.shared_buffer(COMPRESS_RATIO * INDEX_WIDTH * 2)?,
+                },
+            };
+            let mut saved = saved;
+            self.pending.read_bytes(0, &mut saved.pending)?;
+            self.rollback = Some(saved);
+            Ok(())
+        }
+
+        /// Forget verified rows after a frontier of `kept_end`. Compressed
+        /// groups are derived from the frontier and rewrite identically when
+        /// replayed, while the open group is restored from its saved copy and
+        /// the kept rows.
+        pub(crate) fn rewind_verified_rows(&mut self, first: u64, kept_end: u64) -> Result<()> {
+            ensure!(
+                self.valid && first <= kept_end && kept_end <= self.frontier,
+                "QSA device index cannot undo rows"
+            );
+            let saved = self
+                .rollback
+                .as_ref()
+                .context("QSA index has no saved rows")?;
+            let width = INDEX_WIDTH * 2;
+            let mut raw = vec![0u8; COMPRESS_RATIO * width];
+            saved.rows.read_bytes(0, &mut raw)?;
+            let mut pending = saved.pending.clone();
+            let group_start = kept_end - kept_end % COMPRESS_RATIO as u64;
+            for absolute in group_start.max(first)..kept_end {
+                let slot = usize::try_from(absolute % COMPRESS_RATIO as u64)?;
+                let row = usize::try_from(absolute - first)?;
+                pending[slot * width..(slot + 1) * width]
+                    .copy_from_slice(&raw[row * width..(row + 1) * width]);
+            }
+            self.pending.write_bytes(0, &pending)?;
+            self.frontier = kept_end;
+            Ok(())
+        }
+
+        /// Forget the newest row of a single-token append. Its open-group slot
+        /// is overwritten when replayed, and earlier slots stay intact.
+        pub(crate) fn rewind_step(&mut self) -> Result<()> {
+            ensure!(
+                self.valid && self.frontier > 0,
+                "QSA index cannot undo a row"
+            );
+            self.frontier -= 1;
+            Ok(())
         }
 
         pub(crate) fn publish_after_wait(&mut self) -> Result<u64> {
@@ -1623,6 +1703,7 @@ mod gpu {
                     metal: metal.clone(),
                     rope: QsaRope::new(&metal)?,
                     norm: upload(&metal, &bytes(&[0; INDEX_WIDTH]))?,
+                    norm_gamma: false,
                     compress: metal.compile_msl_strict(SOURCE, "qsa_index_compress")?,
                     score: metal.compile_msl_strict(SOURCE, "qsa_index_scores")?,
                     factors: metal.compile_msl_strict(
@@ -1791,6 +1872,7 @@ mod gpu {
                 metal: metal.clone(),
                 rope: QsaRope::new(&metal)?,
                 norm: metal.shared_buffer(INDEX_WIDTH * 2)?,
+                norm_gamma: false,
                 compress: metal.compile_msl_strict(SOURCE, "qsa_index_compress")?,
                 score: metal.compile_msl_strict(SOURCE, "qsa_index_scores")?,
                 factors: metal.compile_msl_strict(
@@ -1826,7 +1908,7 @@ mod gpu {
         #[test]
         fn device_compression_preserves_released_bf16_group_bytes() -> Result<()> {
             let metal = Metal::new()?;
-            let kernels = DeviceIndexKernels::new(&metal)?;
+            let kernels = DeviceIndexKernels::new(&metal, false)?;
             let reference = metal.compile_msl_strict(SOURCE, "qsa_index_compress")?;
             let words: Vec<u16> = (0..4 * INDEX_WIDTH)
                 .map(|i| bf16::from_f32((i % 29) as f32 / 32.0 - 0.4).to_bits())
@@ -1866,12 +1948,96 @@ mod gpu {
         }
 
         #[test]
+        fn gguf_gamma_compression_matches_independent_mean_rms_reference() -> Result<()> {
+            let metal = Metal::new()?;
+            let kernels = DeviceIndexKernels::new(&metal, true)?;
+            let reference =
+                metal.compile_msl_strict(&norm_source(SOURCE, true), "qsa_index_compress")?;
+            let raw = upload(&metal, &bytes(&vec![bf16::ONE.to_bits(); 4 * INDEX_WIDTH]))?;
+            let pending = upload(&metal, &bytes(&vec![bf16::ONE.to_bits(); 3 * INDEX_WIDTH]))?;
+            let current = upload(&metal, &bytes(&vec![bf16::ONE.to_bits(); INDEX_WIDTH]))?;
+            let weight = upload(
+                &metal,
+                &vec![0.5f32; INDEX_WIDTH]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )?;
+            let cosine = upload(&metal, &bytes(&[bf16::ONE.to_bits(); 64]))?;
+            let sine = upload(&metal, &[0; 128])?;
+            let group = upload(&metal, &0u32.to_le_bytes())?;
+            let status = upload(&metal, &0u32.to_le_bytes())?;
+            let args = upload(
+                &metal,
+                &[0u32, 4, 0, 1]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )?;
+            let outputs = [
+                metal.shared_buffer(256)?,
+                metal.shared_buffer(256)?,
+                metal.shared_buffer(256)?,
+            ];
+            let mut batch = metal.batch()?;
+            // SAFETY: Complete four-row groups, unit rotary factors and disjoint outputs.
+            unsafe {
+                batch.dispatch_1d(
+                    &reference,
+                    &[&raw, &weight, &cosine, &sine, &outputs[0]]
+                        .map(|buffer| Binding { buffer, offset: 0 }),
+                    32,
+                    32,
+                )?;
+                batch.dispatch_1d(
+                    &kernels.compress,
+                    &[
+                        &pending,
+                        &current,
+                        &weight,
+                        &cosine,
+                        &sine,
+                        &outputs[1],
+                        &group,
+                        &status,
+                    ]
+                    .map(|buffer| Binding { buffer, offset: 0 }),
+                    32,
+                    32,
+                )?;
+                batch.dispatch_1d(
+                    &kernels.compress_chunk,
+                    &[&pending, &raw, &weight, &outputs[2], &status, &args]
+                        .map(|buffer| Binding { buffer, offset: 0 }),
+                    32,
+                    32,
+                )?;
+            }
+            batch.submit().wait()?;
+            let expected = bf16::from_f32((0.5 / (1.0f64 + 1e-6).sqrt()) as f32).to_bits();
+            for output in outputs {
+                let mut encoded = [0; 256];
+                output.read_bytes(0, &mut encoded)?;
+                ensure!(
+                    encoded
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|word| u16::from_le_bytes(*word) == expected),
+                    "QSA compression gamma differs from mean/RMS reference"
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
         fn device_chunk_compression_and_dense_selection_match_host_candidate() -> Result<()> {
             let metal = Metal::new()?;
             let mut index = QsaIndex {
                 metal: metal.clone(),
                 rope: QsaRope::new(&metal)?,
                 norm: upload(&metal, &bytes(&[0; INDEX_WIDTH]))?,
+                norm_gamma: false,
                 compress: metal.compile_msl_strict(SOURCE, "qsa_index_compress")?,
                 score: metal.compile_msl_strict(SOURCE, "qsa_index_scores")?,
                 factors: metal.compile_msl_strict(
@@ -1937,6 +2103,7 @@ mod gpu {
                 metal: metal.clone(),
                 rope: QsaRope::new(&metal)?,
                 norm: upload(&metal, &bytes(&[0; INDEX_WIDTH]))?,
+                norm_gamma: false,
                 compress: metal.compile_msl_strict(SOURCE, "qsa_index_compress")?,
                 score: metal.compile_msl_strict(SOURCE, "qsa_index_scores")?,
                 factors: metal.compile_msl_strict(
@@ -2028,7 +2195,7 @@ mod gpu {
         #[test]
         fn device_radix_matches_selected_sets_and_lower_id_ties() -> Result<()> {
             let metal = Metal::new()?;
-            let kernels = DeviceIndexKernels::new(&metal)?;
+            let kernels = DeviceIndexKernels::new(&metal, false)?;
             for group_total in [513usize, 65_536] {
                 for winner in [None, Some(group_total - 1)] {
                     let mut scores = vec![0.0f32; group_total];
@@ -2112,7 +2279,7 @@ mod gpu {
         #[test]
         fn tiled_radix_expansion_keeps_causal_boundary_and_lower_id_ties() -> Result<()> {
             let metal = Metal::new()?;
-            let kernels = DeviceIndexKernels::new(&metal)?;
+            let kernels = DeviceIndexKernels::new(&metal, false)?;
             let groups = 513usize;
             let frontiers = [2051u32, 2052, 2053, 2054];
             let mut scores = vec![0.0f32; frontiers.len() * groups];
@@ -2202,7 +2369,7 @@ mod gpu {
         #[test]
         fn device_scalar_scores_match_signed_four_head_reference_and_flag_nan() -> Result<()> {
             let metal = Metal::new()?;
-            let kernels = DeviceIndexKernels::new(&metal)?;
+            let kernels = DeviceIndexKernels::new(&metal, false)?;
             let groups = 517usize;
             let query_words: Vec<u16> = (0..QUERY_WORDS)
                 .map(|i| {
@@ -2278,7 +2445,7 @@ mod gpu {
         #[test]
         fn device_matrix_scores_match_signed_causal_reference() -> Result<()> {
             let metal = Metal::new()?;
-            let kernels = DeviceIndexKernels::new(&metal)?;
+            let kernels = DeviceIndexKernels::new(&metal, false)?;
             let rows = 5usize;
             let groups = 517usize;
             let frontier = 2050usize;
@@ -2488,6 +2655,12 @@ mod tests {
 
     #[test]
     fn chunks_check_rows_and_frontier_before_arithmetic_or_allocation() {
+        assert_eq!(
+            chunk_rows(MAX_POSITIONS - 8192, 8192 * 128, 8192 * 512, MAX_POSITIONS).unwrap(),
+            8192
+        );
+        assert!(chunk_rows(MAX_POSITIONS - 8191, 8192 * 128, 8192 * 512, MAX_POSITIONS).is_err());
+        assert!(chunk_rows(0, 8192 * 128, 8192 * 512 - 1, MAX_POSITIONS).is_err());
         for rows in [2, 3, 64, 512, 1024, 2048, 2049, 4096] {
             assert_eq!(
                 chunk_rows(0, rows * 128, rows * 512, MAX_POSITIONS).unwrap(),
@@ -2503,7 +2676,7 @@ mod tests {
             4096
         );
         assert!(chunk_rows(MAX_POSITIONS - 4095, 4096 * 128, 4096 * 512, MAX_POSITIONS).is_err());
-        for rows in [0, 1, 4097] {
+        for rows in [0, 1, crate::prefill_capacity::MAX_ROWS + 1] {
             assert!(chunk_rows(0, rows * 128, rows * 512, MAX_POSITIONS).is_err());
         }
         assert!(chunk_rows(0, 257, 1024, MAX_POSITIONS).is_err());

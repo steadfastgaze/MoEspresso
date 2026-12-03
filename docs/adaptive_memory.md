@@ -96,6 +96,14 @@ their requested slot count and use 2048 rows only when the complete estimate
 fits. Startup reports both capacities. Checkpoints remain reusable across
 prefill widths.
 
+A GGUF file drafts by default only while automatic admission keeps at least 64
+slots after the speculative decoding reserve. Below that, admission plans the
+pool again without the reserve and the engine starts without drafting, and
+`--mtp` keeps drafting at any pool size. A serving pool that still starts below
+64 slots is reported in one startup warning with the free memory observed,
+because its capacity stays fixed until the server is restarted with more free
+memory.
+
 Starting capacity uses automatic admission, including its live-memory
 observation. The adaptive operating ceiling is a separate fixed budget. It
 retains the physical RAM, Metal working-set and optional wired-limit ceilings

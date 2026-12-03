@@ -1,11 +1,39 @@
 use super::*;
 use std::io::Write;
+use std::io::{Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 impl ExpertLayer {
+    fn bundle_file(&self) -> &Arc<File> {
+        match &self.source {
+            ExpertSource::Bundle { file, .. } => file,
+            _ => panic!("expected bundle fixture"),
+        }
+    }
+    fn bundle_path(&self) -> &Path {
+        match &self.source {
+            ExpertSource::Bundle { path, .. } => path,
+            _ => panic!("expected bundle fixture"),
+        }
+    }
+    fn set_data_start_for_test(&mut self, offset: u64) {
+        match &mut self.source {
+            ExpertSource::Bundle { data_start, .. } => *data_start = offset,
+            _ => panic!("expected bundle fixture"),
+        }
+    }
     pub(crate) fn at_eof_for_test(&self) -> Result<Self> {
         let mut layer = self.clone();
-        layer.data_start = layer.file.metadata()?.len();
+        match &mut layer.source {
+            ExpertSource::Bundle {
+                file, data_start, ..
+            } => *data_start = file.metadata()?.len(),
+            ExpertSource::Gguf(sources) => {
+                for source in sources {
+                    *source = source.at_eof_for_test()?;
+                }
+            }
+        }
         Ok(layer)
     }
 }
@@ -32,15 +60,18 @@ impl Fixture {
         }
         let file = File::open(&path).unwrap();
         ExpertLayer {
-            file_identity: file_identity(&file.metadata().unwrap()),
-            file: Arc::new(file),
-            path,
+            source: ExpertSource::Bundle {
+                identity: file_identity(&file.metadata().unwrap()),
+                file: Arc::new(file),
+                path,
+                data_start: 13,
+            },
             layer: index,
             num_experts: 4,
             row_bytes: 12,
-            data_start: 13,
             projections: std::array::from_fn(|i| ProjectionLayout {
                 codec: "iq2_k".into(),
+                ggml_codec: None,
                 out_features: 1,
                 logical_in_features: 256,
                 stored_in_features: 256,
@@ -60,7 +91,7 @@ impl Drop for Fixture {
 fn positional_rows_match_independent_allocating_reader_and_leave_cursor() {
     let fixture = Fixture::new();
     let layer = fixture.layer(0);
-    let mut cursor = &*layer.file;
+    let mut cursor = layer.bundle_file().as_ref();
     cursor.seek(SeekFrom::Start(7)).unwrap();
     let workspace = ExpertRowWorkspace::new(24).unwrap();
     for id in [3, 0, 2, 1, 3, 0] {
@@ -80,13 +111,13 @@ fn invalid_ranges_and_short_reads_fail_without_a_complete_row() {
     assert_eq!(row, [0xaa; 12]);
     assert!(layer.read_row_into(0, &mut row[..11]).is_err());
     assert_eq!(row, [0xaa; 12]);
-    layer.data_start = u64::MAX - 1;
+    layer.set_data_start_for_test(u64::MAX - 1);
     assert!(layer.read_row_into(0, &mut row).is_err());
     assert_eq!(row, [0xaa; 12]);
-    layer.data_start = 13;
+    layer.set_data_start_for_test(13);
     std::fs::OpenOptions::new()
         .write(true)
-        .open(&layer.path)
+        .open(layer.bundle_path())
         .unwrap()
         .set_len(60)
         .unwrap();
@@ -123,12 +154,12 @@ fn forty_eight_descriptors_are_shared_with_prefill_and_dropped_with_owners() {
     let layers: Vec<_> = (0..48).map(|i| fixture.layer(i)).collect();
     let weak: Vec<_> = layers
         .iter()
-        .map(|layer| Arc::downgrade(&layer.file))
+        .map(|layer| Arc::downgrade(layer.bundle_file()))
         .collect();
     let prefill = layers.clone();
     for (decode, batch) in layers.iter().zip(&prefill) {
-        assert!(Arc::ptr_eq(&decode.file, &batch.file));
-        assert_eq!(Arc::strong_count(&decode.file), 2);
+        assert!(Arc::ptr_eq(decode.bundle_file(), batch.bundle_file()));
+        assert_eq!(Arc::strong_count(decode.bundle_file()), 2);
     }
     drop(layers);
     assert!(weak.iter().all(|file| file.upgrade().is_some()));
@@ -141,7 +172,7 @@ fn atomic_path_replacement_cannot_pair_different_validated_files() {
     let fixture = Fixture::new();
     let layer = fixture.layer(0);
     assert!(layer.same_source(&fixture.layer(0)));
-    std::fs::rename(&layer.path, fixture.0.join("retained")).unwrap();
+    std::fs::rename(layer.bundle_path(), fixture.0.join("retained")).unwrap();
     let replacement = fixture.layer(0);
     assert!(!layer.same_source(&replacement));
     assert!(layer.same_source(&layer.clone()));

@@ -2,9 +2,9 @@
 
 `make help` lists the maintained commands. The check targets require `make`;
 opt-in test gates and `make dist-check` also require ripgrep (`rg`). Cargo
-commands use the committed lockfile. Run on a supported macOS Metal host with
-the Rust toolchain, Clippy and rustfmt installed. Compile-only checks do not
-execute Metal kernels.
+commands use the committed lockfile and a Rust toolchain at or above the
+`rust-version` in `Cargo.toml`, with its Clippy and rustfmt. Run on a supported
+macOS Metal host. Compile-only checks do not execute Metal kernels.
 
 ## Regular checks
 
@@ -26,18 +26,65 @@ Ignored package, external-oracle and acceptance tests are separate opt-in gates.
 Their wrapper first verifies that the exact ignored test exists, so a renamed
 or unavailable test cannot report a successful zero-test run.
 
-The ignored-test wrapper owns each Cargo process group during test discovery
-and execution. Interrupts reach only that group, and cleanup waits for owned
-descendants before returning. CPU process regressions cover exact-name
-preflight, signal forwarding and escalation without model weights:
+For `lib-release-live` gates, the ignored-test wrapper owns each Cargo
+process group through test discovery and execution, so interrupts reach only
+that group. Cleanup waits for owned descendants. CPU process regressions cover
+exact-name preflight, signal forwarding and escalation without model weights:
 
 ```sh
 cargo test --locked --test test_ignored
 ```
 
+## GGUF checks
+
+The supported execution artifacts are `Qwen3.8-Flash-Next-Q2.gguf` and
+`Qwen3.8-Flash-Next-Q4.gguf` from `antirez/qwen3.8-flash-next-gguf`. The Q2
+file's 48 trunk layers use original IQ2_XXS gate/up experts and Q2_K down
+experts with 640 logical inputs in 768-value stored rows. The Q4 file uses
+Q4_K gate/up and MXFP4 down experts and is otherwise byte-identical. Run each
+GGUF gate on both files. Dense and parameter storage includes Q8_0, F16, F32 and BF16;
+the original BF16 PLE table remains on SSD. Optional prediction-layer tensors
+are outside trunk execution. Loading rejects other storage types and split
+GGUF files.
+
+The GGUF reader checks bounded metadata, storage geometry and non-overlapping
+tensor ranges without reading complete tensor payloads. Tensor sources retain
+the validated file descriptor for positional reads. The host gate checks the
+inventory, bindings, storage accounting and adaptive budgets on the CPU:
+
+```sh
+MOESPRESSO_TEST_PACKAGE=/path/to/model.gguf make test-gguf-host
+```
+
+The selected Qwen binding check validates original expert bytes, padded down
+rows, normalization and decay conventions, embedded tokenizer assets, and
+selected BF16 embedding and PLE rows. Additional prediction-layer tensors are
+kept outside the trunk bindings. These checks establish host loading behavior;
+GPU execution and generated quality require separate validation.
+`make test-quality` on a GGUF file also runs the project-owned answer and tool
+cases through the complete model.
+
+The kernel gate runs the first layer's expert kernels on real weights of
+either file and checks them against rows decoded on the CPU. Prefill rows and
+tiles must stay within staged FP64 bounds at 16 slots and at full residency.
+One-token decode is bounded on the summed output. At full residency, decode
+runs the shared expert inside the routed dispatches, and the layer output must
+equal the separate shared branch bit for bit in the first and last layers.
+Dense, HC, PLE and QSA parameter paths are checked against decoded real rows
+too, and a failed decode must leave no sticky pool status:
+
+```sh
+MOESPRESSO_TEST_PACKAGE=/path/to/model.gguf make test-gguf-kernels
+```
+
+It needs exclusive GPU ownership.
+
 ## Real-package checks
 
-Set `MOESPRESSO_TEST_PACKAGE` to an existing Qwen3.8-Flash-Next IQ_K package.
+Set `MOESPRESSO_TEST_PACKAGE` to a native Qwen3.8-Flash-Next IQ_K package
+directory or one of the supported GGUF files. The model, adaptive, conversation
+and acceptance gates use this variable for either input format; the GGUF gates
+require a GGUF file.
 Reserve the Metal device exclusively before running these commands, including
 the ordinary synthetic Metal suite when another inference process is active.
 Do not run GPU make targets concurrently in separate processes.
@@ -50,9 +97,17 @@ MOESPRESSO_TEST_PACKAGE=/path/to/package make roadtest
 MOESPRESSO_TEST_PACKAGE=/path/to/package make test-opencode
 ```
 
+For example, exercise adaptive expert storage and conversation reuse with the
+GGUF file selected explicitly:
+
+```sh
+MOESPRESSO_TEST_PACKAGE=/path/to/Qwen3.8-Flash-Next-Q2.gguf make test-adaptive
+MOESPRESSO_TEST_PACKAGE=/path/to/Qwen3.8-Flash-Next-Q2.gguf make test-conversation
+```
+
 `make test-model` selects tests by their exact names. They check allocated
-and reusable IQ_K row reads, prefill and decode read-ahead EOF recovery, retained-reader and
-workspace failures, overlapped expert publication, bounded handoff failure
+and reusable packed expert row reads, prefill and decode read-ahead EOF recovery,
+retained-reader and workspace failures, overlapped expert publication, bounded handoff failure
 recovery and injected Metal errors followed by a new request on the same
 engine, plus exact memory/disk state restoration and cross-prefill-width
 reuse. The snapshot test opens only its own isolated checkpoint directory;
@@ -64,6 +119,10 @@ routing policy after a failed future read and successful retry. The retained
 real-weight grouped MLP check compares outputs with an independent staged
 reference at 17 and 65 rows, in full and bounded 93-slot residency.
 It requires unchanged unbiased routes and guarded outputs.
+For GGUF, small batches retain the decode comparison. Tiled batches use an
+independently decoded FP64 reference that models transient operand staging;
+the checks require exact routes, scores and outputs across residency
+configurations.
 
 `make test-adaptive` exercises growth beyond startup, release during generation,
 cache preservation, committed logits and boundary failure recovery. It injects
@@ -186,6 +245,8 @@ These gates run directly against the native engine and package tokenizer. They
 require no API, Python, downloaded question set or external service. Reserve
 exclusive GPU ownership. They load real weights and remain outside `make test`.
 The scoring and output-grading unit tests run in the regular suite.
+`MOESPRESSO_TEST_PACKAGE` accepts either the native package directory or the
+supported GGUF file. Record and compare the same selected model source.
 
 First select a build whose behavior has been reviewed and record a baseline
 outside the source tree:
@@ -228,8 +289,8 @@ MOESPRESSO_TEST_PACKAGE=/path/to/package MOESPRESSO_QUALITY_BASELINE=/path/to/ba
 MOESPRESSO_TEST_PACKAGE=/path/to/package MOESPRESSO_QUALITY_BASELINE=/path/to/baseline make test-quality-long
 ```
 
-For a supported 4096-row prefill schedule, explicitly select the engine
-workspace and chunk width with `MOESPRESSO_QUALITY_PREFILL_ROWS=4096`. Compare
+For a supported 4096- or 8192-row prefill schedule, explicitly select the engine
+workspace and chunk width with `MOESPRESSO_QUALITY_PREFILL_ROWS`. Compare
 against independently recorded 512-row references by also setting
 `MOESPRESSO_QUALITY_REFERENCE_PREFILL_ROWS=512`. The declaration must match the
 stored recipe's width; package, capacity, routing, context, token sequences,
@@ -257,13 +318,19 @@ their `long/` equivalents, must already exist for the selected gate. The short
 prompts exercise a 4096-row workspace with shorter actual chunks. The long
 case retains frontiers 2047/2048/2049 and 8447/8448/8449, then 10240; its span
 from 2049 to 8447 executes a full 4096-row chunk. Selecting this quality width
-does not change automatic serving's 2048-row preference.
+does not change automatic serving's 2048-row preference. The 8192-row workspace
+is also explicit. This fixture's largest interval contains 6398 tokens, so it
+does not exercise a complete 8192-row chunk. Complete-width checks additionally
+need a contiguous 8192-token span and a shorter tail, compared at the same
+chunk width to isolate an execution change from a schedule change.
 
 Each suite stores a small recipe and raw BF16 rows in its own `short` or `long`
 subdirectory. Missing or incompatible baselines fail before model loading.
 Recording never overwrites a suite. The recipe pins package identity, token
-sequences, case order, capacity, routing and prefill schedule; it has no paths,
-machine identifiers or executable digests. Generated baselines stay outside
+sequences, case order, capacity, routing and prefill schedule; it stores no
+paths or executable digests. GGUF package identity includes the artifact name
+and a fingerprint of the retained source file generation, so a matching model
+name alone cannot admit a different source. Generated baselines stay outside
 the committed repository. Capturing and comparing the same revision validates
 the mechanism and repeatability, not independent model correctness. A baseline
 from a qualified earlier revision can detect subsequent regression.
@@ -285,11 +352,51 @@ with the reference. Generated answer/tool checks evaluate the project-owned
 tasks independently. Cross-width comparisons retain the same numerical limits;
 the width declaration never adjusts tolerances or refreshes a baseline.
 
+## Speculative decoding checks
+
+Select a GGUF file with `MOESPRESSO_TEST_PACKAGE` and run
+`make test-gguf-speculation`. It compares
+verified rows with serial decode on real weights, including undoing one and two
+rows across every index group position. Verified rows in bounded pools of 16, 24
+and 64 slots must equal full residency bit for bit under unbiased routing. These
+sizes cover the serial route path, a mix of handoff and serial rounds, and the
+handoff alone. A bounded round that fails while its expert demand is
+outstanding must leave the engine able to verify again with the same logits.
+It also checks three things that need the
+same exclusive GPU ownership: draft allocations stay within the admission reserve,
+teacher-forced verified logits stay as close to serial decode as prefill rows of
+the same widths, and the graded answer and tool cases pass under speculation with
+512 slots and with 128 slots through the cache prior. Prefill is the control for
+the logit check because batched and single-token kernels already differ slightly,
+so the check needs no recorded baseline.
+
+Bounded throughput has no DwarfStar reference in this check. Compare the default
+speculative decode with `--no-mtp` at the same `--expert-capacity` and cache
+routing, in alternating fresh processes. Compare full-residency throughput
+against DwarfStar on identical prompt tokens from `ds4 --dump-tokens`, in fresh
+processes on an otherwise idle machine. Report medians of alternating runs:
+single runs occasionally read about 7% low with no known cause, and do not
+reproduce. Use several prompts of code and prose, since engines diverge at near
+ties and a short prompt's acceptance then reflects its continuation as much as
+its speed. At nonzero temperature, compare several seeds and pass `--top-p` and
+`--min-p` explicitly, because the DwarfStar CLI filters by default.
+
 ## External numerical references
 
 ```sh
-MLP_SIGMOID_BF16_ORACLE=/path/to/bf16-table.bin IQK_SIGMOID_ORACLE=/path/to/fp16-table.bin make test-oracles
+MLP_SIGMOID_BF16_ORACLE=/path/to/bf16-table.bin IQK_SIGMOID_ORACLE=/path/to/fp16-table.bin \
+MOESPRESSO_GGML_ORACLE=/path/to/ggml-codec-oracle MOESPRESSO_TEST_PACKAGE=/path/to/model.gguf \
+make test-oracles
 ```
+
+The GGML decoder is an executable. It reads records from standard input, each
+a little-endian `u32` GGML type, `u32` element count and `u32` byte length
+followed by the row bytes, and writes each row to standard output as
+little-endian binary32 values. It exits with a nonzero status on input it
+cannot decode. The gate compares synthetic blocks of each supported storage
+type and the first, middle and last row of one real tensor per type, on the CPU
+and through the packed Metal projections. Missing inputs, decoder failures,
+nonfinite results and mismatched values fail the gate.
 
 The tables contain 65,536 little-endian 16-bit outputs, one for each input bit
 pattern. The BF16 check dispatches the native Metal sigmoid kernel. The FP16
@@ -306,7 +413,8 @@ make dist-check
 The source-only gate assembles files from the declared source directories
 through an explicit path and extension allowlist. It rejects private paths,
 links, non-source files and machine-local paths, requires the lockfile and
-license/notice files, checks those files byte for byte after extraction, then
+license/notice files, verifies exact archive membership without platform
+metadata, checks those files byte for byte after extraction, then
 rebuilds all Cargo targets from the extracted archive with `--locked --offline`
 and an independent target directory. Fetch the locked dependencies before this
 offline check. It writes the successful archive to

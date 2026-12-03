@@ -44,10 +44,11 @@ Run focused tests during development, then `make lint` and `make test` before
 declaring a change complete. `make lint` checks formatting and runs Clippy with
 warnings denied on all Cargo targets. `make test` includes synthetic Metal tests
 and requires a supported macOS Metal host. Reserve exclusive GPU ownership for
-`make test-model`, `make roadtest` and `make test-opencode`; select the package
-explicitly with `MOESPRESSO_TEST_PACKAGE`. Never run every ignored test as a
-single campaign. External sigmoid oracle checks use `make test-oracles` and
-must fail if the selected oracle is absent. Run `make dist-check` for source
+`make test-model`, `make test-gguf-kernels`, `make test-gguf-speculation`,
+`make roadtest` and `make test-opencode`; select the package explicitly with
+`MOESPRESSO_TEST_PACKAGE`. Never run every ignored test as a single campaign.
+External oracle checks use `make test-oracles` and must fail if a selected
+oracle is absent. Run `make dist-check` for source
 release changes and follow `docs/distribution.md` for binary notice bundles.
 `make help` and `docs/testing.md` describe these maintained gates.
 Run `make test-conversation` for request admission, prompt reuse or
